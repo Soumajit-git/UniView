@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle Soft Shadow -->
+    <path
+        android:fillColor="#26000000"
+        android:pathData="M37,30 L61,30 L73,42 L73,77 C73,79.2 71.2,81 69,81 L37,81 C34.8,81 33,79.2 33,77 L33,34 C33,31.8 34.8,30 37,30 Z" />
+
+    <!-- Main Document Sheet -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37,28 L60,28 L72,40 L72,75 C72,77.2 70.2,79 68,79 L37,79 C34.8,79 33,77.2 33,75 L33,32 C33,29.8 34.8,28 37,28 Z" />
+
+    <!-- Folded Corner Flap -->
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M60,28 L60,37 C60,38.7 61.3,40 63,40 L72,40 Z" />
+
+    <!-- Multi-Format Accent Bars (Docs / Sheets / Slides) -->
+    <!-- Line 1: Blue (Word / PDF) -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M41,47 L55,47 C56.1,47 57,47.9 57,49 C57,50.1 56.1,51 55,51 L41,51 C39.9,51 39,50.1 39,49 C39,47.9 39.9,47 41,47 Z" />
+
+    <!-- Line 2: Emerald (Excel / CSV) -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M41,55 L63,55 C64.1,55 65,55.9 65,57 C65,58.1 64.1,59 63,59 L41,59 C39.9,59 39,58.1 39,57 C39,55.9 39.9,55 41,55 Z" />
+
+    <!-- Line 3: Amber/Coral (PowerPoint) -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M41,63 L59,63 C60.1,63 61,63.9 61,65 C61,66.1 60.1,67 59,67 L41,67 C39.9,67 39,66.1 39,65 C39,63.9 39.9,63 41,63 Z" />
+
+</vector>
