@@ -56,6 +56,14 @@ jobs:
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --console=plain
 
+      - name: Upload unit test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          retention-days: 7
+
       - name: Build release APK & AAB
         run: ./gradlew assembleRelease bundleRelease --console=plain
 
@@ -118,5 +126,4 @@ jobs:
           files: |
             release-assets/UniView-${{ steps.package.outputs.tag }}-release.apk
             release-assets/UniView-${{ steps.package.outputs.tag }}-release.aab
-            release-assets/SHA256SUMS.txt
             release-assets/SHA256SUMS.txt
