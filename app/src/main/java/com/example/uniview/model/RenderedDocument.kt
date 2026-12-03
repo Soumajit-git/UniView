@@ -42,9 +42,14 @@ data class DocTableCell(
     val blocks: List<WordBlock>,
     val backgroundColorArgb: Int? = null,
     val borderColorArgb: Int? = null,
+    val borderTopArgb: Int? = borderColorArgb,
+    val borderBottomArgb: Int? = borderColorArgb,
+    val borderLeftArgb: Int? = borderColorArgb,
+    val borderRightArgb: Int? = borderColorArgb,
     val colSpan: Int = 1,
     val rowSpan: Int = 1,
-    val align: DocTextAlign = DocTextAlign.START
+    val align: DocTextAlign = DocTextAlign.START,
+    val verticalMergeContinue: Boolean = false
 )
 
 @Immutable
@@ -58,6 +63,7 @@ sealed interface WordBlock {
         val level: Int,
         val spans: List<RichTextSpan>,
         val align: DocTextAlign = DocTextAlign.START,
+        val backgroundColorArgb: Int? = null,
         val spacingBeforeDp: Float = 10f,
         val spacingAfterDp: Float = 4f
     ) : WordBlock
@@ -150,6 +156,12 @@ data class SlideParagraph(
     val bulletChar: String = "•"
 )
 
+enum class SlideVerticalAlign {
+    TOP,
+    CENTER,
+    BOTTOM
+}
+
 sealed interface SlideElement {
     val xRatio: Float?
     val yRatio: Float?
@@ -164,6 +176,14 @@ sealed interface SlideElement {
         override val hRatio: Float? = null,
         val backgroundColorArgb: Int? = null,
         val borderColorArgb: Int? = null,
+        val borderWidthDp: Float = 1f,
+        val cornerRadiusDp: Float = 4f,
+        val isOval: Boolean = false,
+        val verticalAlign: SlideVerticalAlign = SlideVerticalAlign.TOP,
+        val paddingLeftPt: Float = 4f,
+        val paddingRightPt: Float = 4f,
+        val paddingTopPt: Float = 3f,
+        val paddingBottomPt: Float = 3f,
         val paragraphs: List<SlideParagraph>
     ) : SlideElement
 
@@ -201,7 +221,8 @@ sealed interface SlideElement {
         override val yRatio: Float? = null,
         override val wRatio: Float? = null,
         override val hRatio: Float? = null,
-        val rows: List<DocTableRow>
+        val rows: List<DocTableRow>,
+        val columnWidthsPt: List<Float> = emptyList()
     ) : SlideElement
 }
 
@@ -211,6 +232,7 @@ data class SlideData(
     val widthPt: Float = 960f,
     val heightPt: Float = 540f,
     val backgroundColorArgb: Int? = null,
+    val defaultTextColorArgb: Int? = null,
     val elements: List<SlideElement>,
     val notes: String? = null
 )

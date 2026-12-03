@@ -1,5 +1,6 @@
 package com.example.uniview.ui.viewer
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,6 +34,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -58,7 +60,7 @@ import com.example.uniview.ui.components.AmbientGlassBackground
 import com.example.uniview.ui.components.FileTypeBadge
 import com.example.uniview.ui.components.GlassSurface
 import com.example.uniview.ui.components.GlassTopBarContainer
-import com.example.uniview.ui.components.glassContainerColor
+import com.example.uniview.ui.theme.LocalGlassTokens
 import com.example.uniview.util.FormatUtils
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -320,27 +322,34 @@ private fun DocumentDetailsBottomSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val tokens = LocalGlassTokens.current
+    val sheetContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+        alpha = if (tokens.isDark) 0.95f else 0.97f
+    )
+    val sheetCardColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+        alpha = if (tokens.isDark) 0.92f else 0.95f
+    )
+    val scrimColor = Color.Black.copy(alpha = if (tokens.isDark) 0.58f else 0.42f)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = glassContainerColor(
-            elevated = true,
-            baseColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        )
+        containerColor = sheetContainerColor,
+        scrimColor = scrimColor
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(horizontal = 4.dp)
             ) {
                 FileTypeBadge(
                     format = details.format,
@@ -361,26 +370,46 @@ private fun DocumentDetailsBottomSheet(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-            DetailRow(label = "File Name", value = details.displayName)
-            DetailRow(
-                label = "Type & Extension",
-                value = ".${details.format.extension}  (${details.mimeType})"
-            )
-            DetailRow(
-                label = "File Size",
-                value = FormatUtils.formatFileSizeDetailed(details.sizeBytes)
-            )
-            DetailRow(label = "Location", value = details.displayPath)
-            DetailRow(
-                label = "Last Modified",
-                value = FormatUtils.formatFullDateTime(details.lastModifiedMillis)
-            )
-            DetailRow(
-                label = "Last Opened in UniView",
-                value = FormatUtils.formatFullDateTime(details.lastOpenedMillis)
-            )
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = sheetCardColor,
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DetailRow(label = "File Name", value = details.displayName)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    DetailRow(
+                        label = "Type & Extension",
+                        value = ".${details.format.extension}  (${details.mimeType})"
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    DetailRow(
+                        label = "File Size",
+                        value = FormatUtils.formatFileSizeDetailed(details.sizeBytes)
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    DetailRow(label = "Location", value = details.displayPath)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    DetailRow(
+                        label = "Last Modified",
+                        value = FormatUtils.formatFullDateTime(details.lastModifiedMillis)
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    DetailRow(
+                        label = "Last Opened in UniView",
+                        value = FormatUtils.formatFullDateTime(details.lastOpenedMillis)
+                    )
+                }
+            }
         }
     }
 }
@@ -390,10 +419,11 @@ private fun DetailRow(
     label: String,
     value: String
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(

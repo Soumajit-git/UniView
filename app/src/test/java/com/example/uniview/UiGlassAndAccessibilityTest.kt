@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.accessibility.enableAccessibilityChecks
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -21,12 +22,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.uniview.model.CellData
 import com.example.uniview.model.CellStyleInfo
+import com.example.uniview.model.DocTableCell
+import com.example.uniview.model.DocTableRow
 import com.example.uniview.model.DocumentDetails
 import com.example.uniview.model.DocumentFormat
 import com.example.uniview.model.RecentDocument
 import com.example.uniview.model.RenderedDocument
 import com.example.uniview.model.RichTextSpan
 import com.example.uniview.model.SheetData
+import com.example.uniview.model.SlideData
+import com.example.uniview.model.SlideElement
+import com.example.uniview.model.SlideParagraph
 import com.example.uniview.model.WordBlock
 import com.example.uniview.ui.home.HomeScreen
 import com.example.uniview.ui.theme.UniViewTheme
@@ -169,6 +175,11 @@ class UiGlassAndAccessibilityTest {
             composeRule.onNodeWithText("UniView").assertIsDisplayed()
             composeRule.onNodeWithText("Quarterly_Report.pdf").assertIsDisplayed()
             composeRule.onNodeWithContentDescription("Open document").assertIsDisplayed()
+            assertEquals(
+                "Swipe delete icon must stay hidden at rest (not bleeding behind 3-dot icon)",
+                0,
+                composeRule.onAllNodesWithContentDescription("Remove from recent").fetchSemanticsNodes().size
+            )
             composeRule.onRoot().tryPerformAccessibilityChecks()
         }
     }
@@ -279,5 +290,94 @@ class UiGlassAndAccessibilityTest {
             )
             composeRule.onRoot().tryPerformAccessibilityChecks()
         }
+    }
+
+    @Test
+    fun presentationRendersMixedPositionedDarkSlideAndTableCleanly() {
+        val validator = AccessibilityValidator()
+        val pptDoc = RecentDocument(
+            uriString = "content://demo/4",
+            displayName = "Deck.pptx",
+            extension = "pptx",
+            mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            sizeBytes = 512_000L,
+            lastOpenedMillis = 1_760_000_000_000L
+        )
+        val slide = SlideData(
+            slideNumber = 1,
+            widthPt = 960f,
+            heightPt = 540f,
+            backgroundColorArgb = 0xFF0F172A.toInt(),
+            defaultTextColorArgb = 0xFFFFFFFF.toInt(),
+            elements = listOf(
+                SlideElement.TextShape(
+                    xRatio = 0.06f,
+                    yRatio = 0.08f,
+                    wRatio = 0.88f,
+                    hRatio = 0.18f,
+                    backgroundColorArgb = 0xFF1E3A8A.toInt(),
+                    paragraphs = listOf(
+                        SlideParagraph(spans = listOf(RichTextSpan("Positioned Header", bold = true, fontSizeSp = 28f)))
+                    )
+                ),
+                SlideElement.TableElement(
+                    xRatio = 0.06f,
+                    yRatio = 0.32f,
+                    wRatio = 0.88f,
+                    hRatio = 0.35f,
+                    columnWidthsPt = listOf(180f, 260f),
+                    rows = listOf(
+                        DocTableRow(
+                            cells = listOf(
+                                DocTableCell(
+                                    blocks = listOf(WordBlock.Paragraph(listOf(RichTextSpan("Metric", bold = true))))
+                                ),
+                                DocTableCell(
+                                    blocks = listOf(WordBlock.Paragraph(listOf(RichTextSpan("Result", bold = true))))
+                                )
+                            )
+                        )
+                    )
+                ),
+                SlideElement.TextShape(
+                    paragraphs = listOf(
+                        SlideParagraph(spans = listOf(RichTextSpan("Unpositioned Footer Note", fontSizeSp = 14f)))
+                    )
+                )
+            )
+        )
+        val readyState = ViewerUiState.Ready(
+            document = pptDoc,
+            format = DocumentFormat.PPTX,
+            rendered = RenderedDocument.Presentation(slides = listOf(slide)),
+            pdfSession = null,
+            details = DocumentDetails(
+                displayName = pptDoc.displayName,
+                format = DocumentFormat.PPTX,
+                mimeType = pptDoc.mimeType,
+                sizeBytes = pptDoc.sizeBytes,
+                displayPath = "Downloads/Deck.pptx",
+                lastModifiedMillis = null,
+                lastOpenedMillis = pptDoc.lastOpenedMillis
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = true, dynamicColor = false) {
+                ViewerScreen(
+                    document = pptDoc,
+                    uiState = readyState,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    onBack = {},
+                    onShare = {},
+                    onPrint = {}
+                )
+            }
+        }
+        composeRule.enableAccessibilityChecks(validator)
+        composeRule.onNodeWithText("Positioned Header").assertIsDisplayed()
+        composeRule.onNodeWithText("Metric").assertIsDisplayed()
+        composeRule.onNodeWithText("Unpositioned Footer Note").assertIsDisplayed()
+        composeRule.onRoot().tryPerformAccessibilityChecks()
     }
 }

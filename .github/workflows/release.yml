@@ -119,3 +119,4 @@ jobs:
             release-assets/UniView-${{ steps.package.outputs.tag }}-release.apk
             release-assets/UniView-${{ steps.package.outputs.tag }}-release.aab
             release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt

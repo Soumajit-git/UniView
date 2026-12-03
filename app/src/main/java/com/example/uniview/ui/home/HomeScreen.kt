@@ -281,34 +281,39 @@ private fun SwipeableRecentDocumentItem(
         enableDismissFromStartToEnd = false,
         enableDismissFromEndToStart = true,
         backgroundContent = {
-            val containerColor by animateColorAsState(
-                targetValue = if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart) {
-                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f)
-                } else {
-                    glassContainerColor()
-                },
-                label = "swipe_bg"
-            )
-            val iconTint = if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart) {
-                MaterialTheme.colorScheme.onErrorContainer
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            }
+            val isSwipingToDelete =
+                dismissState.dismissDirection == SwipeToDismissBoxValue.EndToStart ||
+                    dismissState.currentValue == SwipeToDismissBoxValue.EndToStart ||
+                    dismissState.targetValue == SwipeToDismissBoxValue.EndToStart
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(containerColor)
-                    .border(glassBorderStroke(), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 20.dp),
-                contentAlignment = Alignment.CenterEnd
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.DeleteOutline,
-                    contentDescription = "Remove from recent",
-                    tint = iconTint
+            if (isSwipingToDelete) {
+                val containerColor by animateColorAsState(
+                    targetValue = if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.90f)
+                    } else {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                    },
+                    label = "swipe_bg"
                 )
+                val iconTint = MaterialTheme.colorScheme.onErrorContainer
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(containerColor)
+                        .border(glassBorderStroke(), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 20.dp),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "Remove from recent",
+                        tint = iconTint
+                    )
+                }
+            } else {
+                Box(modifier = Modifier.fillMaxSize())
             }
         }
     ) {

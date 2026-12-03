@@ -167,6 +167,77 @@ class LegacyOfficeAndFormatTest {
     }
 
     @Test
+    fun parsesBinaryPptEscherPositionedShapeWithFill() {
+        fun record(verInst: Int, type: Int, payload: ByteArray): ByteArray {
+            val buf = ByteBuffer.allocate(8 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+            buf.putShort(verInst.toShort())
+            buf.putShort(type.toShort())
+            buf.putInt(payload.size)
+            buf.put(payload)
+            return buf.array()
+        }
+
+        val docAtomPayload = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(5760)
+            .putInt(4320)
+            .putInt(0)
+            .putInt(0)
+            .array()
+
+        // Escher OPT (0xF00B) with 1 property: fillColor (0x0181) = RGB(0x1E, 0x3A, 0x8A)
+        val optPayload = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0181.toShort())
+            .putInt(0x008A3A1E)
+            .array()
+        val optRecord = record(0x0013, 0xF00B, optPayload)
+
+        // EscherClientAnchor (0xF010): 8-byte short form (top, left, right, bottom in master units)
+        val anchorPayload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(432)   // top = 10%
+            .putShort(576)   // left = 10%
+            .putShort(5184)  // right = 90%
+            .putShort(1728)  // bottom = 40%
+            .array()
+        val anchorRecord = record(0x0000, 0xF010, anchorPayload)
+
+        val textHeader = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0).array()
+        val textBytes = "Escher Banner".toByteArray(StandardCharsets.UTF_16LE)
+        val clientTextbox = record(
+            0x000F,
+            0xF00D,
+            record(0, 0x0F9F, textHeader) + record(0, 0x0FA0, textBytes)
+        )
+
+        val spContainer = record(0x000F, 0xF004, optRecord + anchorRecord + clientTextbox)
+        val spgrContainer = record(0x000F, 0xF003, spContainer)
+        val dgContainer = record(0x000F, 0xF002, spgrContainer)
+        val ppDrawing = record(0x000F, 0x040C, dgContainer)
+        val slideRecord = record(0x000F, 0x03EE, ppDrawing)
+
+        val docRecord = record(0x000F, 0x03E8, record(0, 0x03E9, docAtomPayload))
+        val fullStream = docRecord + slideRecord
+
+        val fsOut = ByteArrayOutputStream()
+        POIFSFileSystem().use { fs ->
+            fs.createDocument(ByteArrayInputStream(fullStream), "PowerPoint Document")
+            fs.writeFilesystem(fsOut)
+        }
+
+        val parsed = LegacyOfficeParsers.parsePpt(ByteArrayInputStream(fsOut.toByteArray()))
+        assertEquals(1, parsed.slides.size)
+        val slide = parsed.slides[0]
+        assertEquals(720f, slide.widthPt, 0.5f)
+        assertEquals(540f, slide.heightPt, 0.5f)
+        val shape = slide.elements.filterIsInstance<SlideElement.TextShape>().first()
+        assertEquals("Escher Banner", shape.paragraphs.first().spans.joinToString("") { it.text })
+        assertEquals(0xFF1E3A8A.toInt(), shape.backgroundColorArgb)
+        assertEquals(0.1f, shape.xRatio ?: 0f, 0.01f)
+        assertEquals(0.1f, shape.yRatio ?: 0f, 0.01f)
+        assertEquals(0.8f, shape.wRatio ?: 0f, 0.01f)
+        assertEquals(0.3f, shape.hRatio ?: 0f, 0.01f)
+    }
+
+    @Test
     fun formatsExcelColumnNamesAndFileSizes() {
         assertEquals("A", FormatUtils.excelColumnName(0))
         assertEquals("Z", FormatUtils.excelColumnName(25))

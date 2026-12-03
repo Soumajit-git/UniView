@@ -14,6 +14,7 @@ import com.example.uniview.model.SheetData
 import com.example.uniview.model.SlideData
 import com.example.uniview.model.SlideElement
 import com.example.uniview.model.SlideParagraph
+import com.example.uniview.model.SlideVerticalAlign
 import com.example.uniview.model.WordBlock
 import org.w3c.dom.Document
 import org.w3c.dom.Element
@@ -39,11 +40,19 @@ object OoxmlParsers {
         val documentBytes = entries["word/document.xml"]
             ?: throw CorruptedDocumentException("Invalid DOCX structure: missing word/document.xml")
 
-        val headingStyles = entries["word/styles.xml"]?.let(::parseDocxHeadingStyles).orEmpty()
-        val numberingFormats = entries["word/numbering.xml"]?.let(::parseDocxNumberingFormats).orEmpty()
         val docRels = entries["word/_rels/document.xml.rels"]
             ?.let { parseRelationships(it, baseDir = "word") }
             .orEmpty()
+
+        val themePath = docRels.values.firstOrNull { it.contains("theme/theme") && it.endsWith(".xml") }
+            ?: "word/theme/theme1.xml"
+        val themeColorMap = entries[themePath]?.let(::parseThemeColorMap).orEmpty()
+
+        val stylesContext = entries["word/styles.xml"]
+            ?.let { parseDocxStylesContext(it, themeColorMap) }
+            ?: DocxStylesContext()
+
+        val numberingFormats = entries["word/numbering.xml"]?.let(::parseDocxNumberingFormats).orEmpty()
 
         val doc = parseXml(documentBytes)
         val body = findFirstChildLocal(doc.documentElement, "body")
@@ -58,7 +67,8 @@ object OoxmlParsers {
 
         extractDocxBlocks(
             container = body,
-            headingStyles = headingStyles,
+            styles = stylesContext,
+            themeColorMap = themeColorMap,
             numberingFormats = numberingFormats,
             docRels = docRels,
             entries = entries,
@@ -130,9 +140,9 @@ object OoxmlParsers {
             ?.let { parseRelationships(it, baseDir = "ppt") }
             .orEmpty()
 
-        val themeColors = entries["ppt/theme/theme1.xml"]
-            ?.let(::parseThemeColors)
-            .orEmpty()
+        val defaultThemePath = presRels.values.firstOrNull { it.contains("theme/theme") && it.endsWith(".xml") }
+            ?: "ppt/theme/theme1.xml"
+        val defaultThemeMap = entries[defaultThemePath]?.let(::parseThemeColorMap).orEmpty()
 
         val presDoc = parseXml(presentationBytes)
         val sldSz = findElementsByLocalName(presDoc.documentElement, "sldSz").firstOrNull()
@@ -155,33 +165,48 @@ object OoxmlParsers {
             throw CorruptedDocumentException("No slides found in PPTX presentation.")
         }
 
+        val masterCache = mutableMapOf<String, PptxMasterInfo>()
+        val layoutCache = mutableMapOf<String, PptxLayoutInfo?>()
+
         val slides = slidePaths.mapIndexedNotNull { idx, slidePath ->
             val slideBytes = entries[slidePath] ?: return@mapIndexedNotNull null
+            val slideDir = slidePath.substringBeforeLast('/', "ppt/slides")
             val slideFileName = slidePath.substringAfterLast('/')
-            val slideRelsPath = "ppt/slides/_rels/$slideFileName.rels"
+            val slideRelsPath = "$slideDir/_rels/$slideFileName.rels"
             val slideRels = entries[slideRelsPath]
-                ?.let { parseRelationships(it, baseDir = "ppt/slides") }
+                ?.let { parseRelationships(it, baseDir = slideDir) }
                 .orEmpty()
 
             val notesPath = slideRels.values.firstOrNull { it.contains("notesSlides/notesSlide") }
             val notesText = notesPath?.let { entries[it] }?.let(::parsePptxNotes)
 
-            val masterOrLayoutBg = slideRels.values
-                .firstOrNull { it.contains("slideLayouts/slideLayout") }
-                ?.let { entries[it] }
-                ?.let { parseSlideBackground(it, themeColors) }
+            val layoutPath = slideRels.values.firstOrNull { it.contains("slideLayouts/slideLayout") }
+            val layoutInfo = layoutPath?.let { path ->
+                if (layoutCache.containsKey(path)) {
+                    layoutCache[path]
+                } else {
+                    loadPptxLayout(
+                        layoutPath = path,
+                        entries = entries,
+                        defaultThemeMap = defaultThemeMap,
+                        masterCache = masterCache,
+                        slideCx = slideCx,
+                        slideCy = slideCy
+                    ).also { layoutCache[path] = it }
+                }
+            }
 
             parsePptxSlide(
                 slideNumber = idx + 1,
                 slideBytes = slideBytes,
                 slideRels = slideRels,
                 entries = entries,
-                themeColors = themeColors,
+                defaultThemeMap = defaultThemeMap,
+                layoutInfo = layoutInfo,
                 slideCx = slideCx,
                 slideCy = slideCy,
                 slideWidthPt = slideWidthPt,
                 slideHeightPt = slideHeightPt,
-                fallbackBgColor = masterOrLayoutBg,
                 notes = notesText
             )
         }
@@ -256,16 +281,137 @@ object OoxmlParsers {
 
     // region DOCX helpers
 
-    private fun parseDocxHeadingStyles(bytes: ByteArray): Map<String, Int> {
-        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return emptyMap()
-        val result = mutableMapOf<String, Int>()
-        for (style in findElementsByLocalName(doc.documentElement, "style")) {
+    private data class DocxRunStyle(
+        val bold: Boolean? = null,
+        val italic: Boolean? = null,
+        val underline: Boolean? = null,
+        val strike: Boolean? = null,
+        val fontSizeSp: Float? = null,
+        val textColorArgb: Int? = null,
+        val highlightColorArgb: Int? = null,
+        val fontFamily: DocFontFamily? = null
+    ) {
+        fun merge(over: DocxRunStyle): DocxRunStyle = DocxRunStyle(
+            bold = over.bold ?: bold,
+            italic = over.italic ?: italic,
+            underline = over.underline ?: underline,
+            strike = over.strike ?: strike,
+            fontSizeSp = over.fontSizeSp ?: fontSizeSp,
+            textColorArgb = over.textColorArgb ?: textColorArgb,
+            highlightColorArgb = over.highlightColorArgb ?: highlightColorArgb,
+            fontFamily = over.fontFamily ?: fontFamily
+        )
+    }
+
+    private data class DocxParaStyle(
+        val align: DocTextAlign? = null,
+        val spacingBeforeDp: Float? = null,
+        val spacingAfterDp: Float? = null,
+        val indentLevel: Int? = null,
+        val numId: String? = null,
+        val ilvl: Int? = null,
+        val bgColorArgb: Int? = null,
+        val leftBorderColorArgb: Int? = null,
+        val bottomBorderColorArgb: Int? = null,
+        val outlineLevel: Int? = null,
+        val headingLevel: Int? = null,
+        val runStyle: DocxRunStyle = DocxRunStyle()
+    ) {
+        fun merge(over: DocxParaStyle): DocxParaStyle = DocxParaStyle(
+            align = over.align ?: align,
+            spacingBeforeDp = over.spacingBeforeDp ?: spacingBeforeDp,
+            spacingAfterDp = over.spacingAfterDp ?: spacingAfterDp,
+            indentLevel = over.indentLevel ?: indentLevel,
+            numId = over.numId ?: numId,
+            ilvl = over.ilvl ?: ilvl,
+            bgColorArgb = over.bgColorArgb ?: bgColorArgb,
+            leftBorderColorArgb = over.leftBorderColorArgb ?: leftBorderColorArgb,
+            bottomBorderColorArgb = over.bottomBorderColorArgb ?: bottomBorderColorArgb,
+            outlineLevel = over.outlineLevel ?: outlineLevel,
+            headingLevel = over.headingLevel ?: headingLevel,
+            runStyle = runStyle.merge(over.runStyle)
+        )
+    }
+
+    private data class DocxBorderSpec(
+        val present: Boolean,
+        val colorArgb: Int?
+    )
+
+    private data class DocxTableBorders(
+        val top: DocxBorderSpec? = null,
+        val bottom: DocxBorderSpec? = null,
+        val left: DocxBorderSpec? = null,
+        val right: DocxBorderSpec? = null,
+        val insideH: DocxBorderSpec? = null,
+        val insideV: DocxBorderSpec? = null
+    ) {
+        fun merge(over: DocxTableBorders): DocxTableBorders = DocxTableBorders(
+            top = over.top ?: top,
+            bottom = over.bottom ?: bottom,
+            left = over.left ?: left,
+            right = over.right ?: right,
+            insideH = over.insideH ?: insideH,
+            insideV = over.insideV ?: insideV
+        )
+    }
+
+    private data class DocxRawStyle(
+        val styleId: String,
+        val type: String,
+        val basedOn: String?,
+        val paraStyle: DocxParaStyle,
+        val tableBorders: DocxTableBorders
+    )
+
+    private class DocxStylesContext(
+        val defaultParaStyle: DocxParaStyle = DocxParaStyle(),
+        val defaultParaStyleId: String? = null,
+        val paraStyles: Map<String, DocxParaStyle> = emptyMap(),
+        val charStyles: Map<String, DocxRunStyle> = emptyMap(),
+        val tableBorders: Map<String, DocxTableBorders> = emptyMap()
+    )
+
+    private fun parseDocxStylesContext(
+        bytes: ByteArray,
+        themeColorMap: Map<String, Int>
+    ): DocxStylesContext {
+        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return DocxStylesContext()
+        val root = doc.documentElement
+
+        val docDefaults = findFirstChildLocal(root, "docDefaults")
+        val defRunStyle = docDefaults
+            ?.let { findFirstChildLocal(it, "rPrDefault") }
+            ?.let { findFirstChildLocal(it, "rPr") }
+            ?.let { parseDocxRPr(it, themeColorMap) }
+            ?: DocxRunStyle()
+
+        val defParaStyle = docDefaults
+            ?.let { findFirstChildLocal(it, "pPrDefault") }
+            ?.let { findFirstChildLocal(it, "pPr") }
+            ?.let { parseDocxPPr(it, themeColorMap) }
+            ?.copy(runStyle = defRunStyle)
+            ?: DocxParaStyle(runStyle = defRunStyle)
+
+        val rawMap = mutableMapOf<String, DocxRawStyle>()
+        var defaultParaId: String? = null
+
+        for (style in findElementsByLocalName(root, "style")) {
             val styleId = style.attributeLocalOrNs("styleId") ?: continue
-            val nameEl = findFirstChildLocal(style, "name")
-            val nameVal = nameEl?.attributeLocalOrNs("val").orEmpty()
-            val pPr = findFirstChildLocal(style, "pPr")
-            val outlineLvl = pPr?.let { findFirstChildLocal(it, "outlineLvl") }
-                ?.attributeLocalOrNs("val")?.toIntOrNull()
+            val type = style.attributeLocalOrNs("type").orEmpty().ifBlank { "paragraph" }
+            val isDefault = style.attributeLocalOrNs("default").let { it == "1" || it.equals("true", true) }
+            if (type == "paragraph" && isDefault && defaultParaId == null) {
+                defaultParaId = styleId
+            }
+
+            val basedOn = findFirstChildLocal(style, "basedOn")?.attributeLocalOrNs("val")
+            val nameVal = findFirstChildLocal(style, "name")?.attributeLocalOrNs("val").orEmpty()
+            val pPr = findFirstChildLocal(style, "pPr")?.let { parseDocxPPr(it, themeColorMap) } ?: DocxParaStyle()
+            val rPr = findFirstChildLocal(style, "rPr")?.let { parseDocxRPr(it, themeColorMap) } ?: DocxRunStyle()
+            val tblBorders = findFirstChildLocal(style, "tblPr")
+                ?.let { findFirstChildLocal(it, "tblBorders") }
+                ?.let { parseDocxTableBorders(it, themeColorMap) }
+                ?: DocxTableBorders()
 
             val headingLevel = when {
                 nameVal.equals("Title", ignoreCase = true) -> 1
@@ -276,14 +422,177 @@ object OoxmlParsers {
                 styleId.startsWith("Heading", ignoreCase = true) -> {
                     styleId.removePrefix("Heading").toIntOrNull()?.coerceIn(1, 6)
                 }
-                outlineLvl != null && outlineLvl in 0..5 -> outlineLvl + 1
+                pPr.outlineLevel != null && pPr.outlineLevel in 0..5 -> pPr.outlineLevel + 1
                 else -> null
             }
-            if (headingLevel != null) {
-                result[styleId] = headingLevel
+
+            rawMap[styleId] = DocxRawStyle(
+                styleId = styleId,
+                type = type,
+                basedOn = basedOn,
+                paraStyle = pPr.copy(headingLevel = headingLevel, runStyle = rPr),
+                tableBorders = tblBorders
+            )
+        }
+
+        val resolvedPara = mutableMapOf<String, DocxParaStyle>()
+        val resolvedChar = mutableMapOf<String, DocxRunStyle>()
+        val resolvedTbl = mutableMapOf<String, DocxTableBorders>()
+
+        fun resolvePara(id: String, visited: MutableSet<String>): DocxParaStyle {
+            resolvedPara[id]?.let { return it }
+            val raw = rawMap[id] ?: return defParaStyle
+            if (!visited.add(id)) return raw.paraStyle
+            val parent = raw.basedOn?.let { resolvePara(it, visited) } ?: defParaStyle
+            val merged = parent.merge(raw.paraStyle)
+            resolvedPara[id] = merged
+            return merged
+        }
+
+        fun resolveChar(id: String, visited: MutableSet<String>): DocxRunStyle {
+            resolvedChar[id]?.let { return it }
+            val raw = rawMap[id] ?: return DocxRunStyle()
+            if (!visited.add(id)) return raw.paraStyle.runStyle
+            val parent = raw.basedOn?.let { resolveChar(it, visited) } ?: DocxRunStyle()
+            val merged = parent.merge(raw.paraStyle.runStyle)
+            resolvedChar[id] = merged
+            return merged
+        }
+
+        fun resolveTbl(id: String, visited: MutableSet<String>): DocxTableBorders {
+            resolvedTbl[id]?.let { return it }
+            val raw = rawMap[id] ?: return DocxTableBorders()
+            if (!visited.add(id)) return raw.tableBorders
+            val parent = raw.basedOn?.let { resolveTbl(it, visited) } ?: DocxTableBorders()
+            val merged = parent.merge(raw.tableBorders)
+            resolvedTbl[id] = merged
+            return merged
+        }
+
+        rawMap.values.forEach { raw ->
+            when (raw.type) {
+                "paragraph" -> resolvePara(raw.styleId, mutableSetOf())
+                "character" -> resolveChar(raw.styleId, mutableSetOf())
+                "table" -> resolveTbl(raw.styleId, mutableSetOf())
             }
         }
-        return result
+
+        return DocxStylesContext(
+            defaultParaStyle = defParaStyle,
+            defaultParaStyleId = defaultParaId,
+            paraStyles = resolvedPara,
+            charStyles = resolvedChar,
+            tableBorders = resolvedTbl
+        )
+    }
+
+    private fun parseDocxRPr(rPr: Element, themeColorMap: Map<String, Int>): DocxRunStyle {
+        val bold = parseWordToggleAttr(rPr, "b")
+        val italic = parseWordToggleAttr(rPr, "i")
+        val uEl = findFirstChildLocal(rPr, "u")
+        val underline = if (uEl != null) uEl.attributeLocalOrNs("val") != "none" else null
+        val strike = parseWordToggleAttr(rPr, "strike")
+        val fontSizeSp = findFirstChildLocal(rPr, "sz")
+            ?.attributeLocalOrNs("val")?.toFloatOrNull()?.div(2f)?.coerceIn(7f, 72f)
+        val textColor = findFirstChildLocal(rPr, "color")?.let { parseWordColorElement(it, themeColorMap) }
+        val highlightColor = findFirstChildLocal(rPr, "highlight")
+            ?.attributeLocalOrNs("val")?.let(::parseNamedHighlightColor)
+            ?: findFirstChildLocal(rPr, "shd")
+                ?.attributeLocalOrNs("fill")?.let(::parseWordHexColor)
+        val fontName = findFirstChildLocal(rPr, "rFonts")
+            ?.let { it.attributeLocalOrNs("ascii") ?: it.attributeLocalOrNs("hAnsi") ?: it.attributeLocalOrNs("cs") }
+        val fontFamily = fontName?.let(::classifyFontFamily)
+        return DocxRunStyle(
+            bold = bold,
+            italic = italic,
+            underline = underline,
+            strike = strike,
+            fontSizeSp = fontSizeSp,
+            textColorArgb = textColor,
+            highlightColorArgb = highlightColor,
+            fontFamily = fontFamily
+        )
+    }
+
+    private fun parseDocxPPr(pPr: Element, themeColorMap: Map<String, Int>): DocxParaStyle {
+        val jcVal = findFirstChildLocal(pPr, "jc")?.attributeLocalOrNs("val")
+        val align = when (jcVal?.lowercase()) {
+            "center" -> DocTextAlign.CENTER
+            "right", "end" -> DocTextAlign.END
+            "both", "distribute" -> DocTextAlign.JUSTIFY
+            "left", "start" -> DocTextAlign.START
+            else -> null
+        }
+
+        val spacingEl = findFirstChildLocal(pPr, "spacing")
+        val beforeDp = spacingEl?.attributeLocalOrNs("before")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 40f)
+        val afterDp = spacingEl?.attributeLocalOrNs("after")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 40f)
+
+        val numPr = findFirstChildLocal(pPr, "numPr")
+        val numId = numPr?.let { findFirstChildLocal(it, "numId") }?.attributeLocalOrNs("val")
+        val ilvl = numPr?.let { findFirstChildLocal(it, "ilvl") }?.attributeLocalOrNs("val")?.toIntOrNull()
+
+        val indEl = findFirstChildLocal(pPr, "ind")
+        val leftTwips = indEl?.attributeLocalOrNs("left")?.toFloatOrNull()
+            ?: indEl?.attributeLocalOrNs("start")?.toFloatOrNull()
+        val indentLevel = ilvl?.coerceIn(0, 5)
+            ?: leftTwips?.let { (it / 360f).roundToInt().coerceIn(0, 5) }
+
+        val pBg = findFirstChildLocal(pPr, "shd")?.let { shd ->
+            parseWordHexColor(shd.attributeLocalOrNs("fill"))
+                ?: resolveWordThemeAttribute(shd, "themeFill", "themeFillTint", "themeFillShade", themeColorMap)
+        }
+
+        val pBdr = findFirstChildLocal(pPr, "pBdr")
+        val leftBorder = pBdr?.let { parseDocxBorderSide(it, "left", themeColorMap) }?.takeIf { it.present }?.colorArgb
+        val bottomBorder = pBdr?.let { parseDocxBorderSide(it, "bottom", themeColorMap) }?.takeIf { it.present }?.colorArgb
+
+        val outlineLvl = findFirstChildLocal(pPr, "outlineLvl")?.attributeLocalOrNs("val")?.toIntOrNull()
+
+        return DocxParaStyle(
+            align = align,
+            spacingBeforeDp = beforeDp,
+            spacingAfterDp = afterDp,
+            indentLevel = indentLevel,
+            numId = numId,
+            ilvl = ilvl,
+            bgColorArgb = pBg,
+            leftBorderColorArgb = leftBorder,
+            bottomBorderColorArgb = bottomBorder,
+            outlineLevel = outlineLvl
+        )
+    }
+
+    private fun parseDocxBorderSide(
+        parent: Element,
+        sideName: String,
+        themeColorMap: Map<String, Int>
+    ): DocxBorderSpec? {
+        val el = findFirstChildLocal(parent, sideName) ?: return null
+        val valAttr = el.attributeLocalOrNs("val").orEmpty()
+        if (valAttr.equals("none", true) || valAttr.equals("nil", true)) {
+            return DocxBorderSpec(present = false, colorArgb = null)
+        }
+        val color = parseWordHexColor(el.attributeLocalOrNs("color"))
+            ?: resolveWordThemeAttribute(el, "themeColor", "themeTint", "themeShade", themeColorMap)
+            ?: 0xFFCBD5E1.toInt()
+        return DocxBorderSpec(present = true, colorArgb = color)
+    }
+
+    private fun parseDocxTableBorders(
+        bordersEl: Element,
+        themeColorMap: Map<String, Int>
+    ): DocxTableBorders {
+        return DocxTableBorders(
+            top = parseDocxBorderSide(bordersEl, "top", themeColorMap),
+            bottom = parseDocxBorderSide(bordersEl, "bottom", themeColorMap),
+            left = parseDocxBorderSide(bordersEl, "left", themeColorMap)
+                ?: parseDocxBorderSide(bordersEl, "start", themeColorMap),
+            right = parseDocxBorderSide(bordersEl, "right", themeColorMap)
+                ?: parseDocxBorderSide(bordersEl, "end", themeColorMap),
+            insideH = parseDocxBorderSide(bordersEl, "insideH", themeColorMap),
+            insideV = parseDocxBorderSide(bordersEl, "insideV", themeColorMap)
+        )
     }
 
     private fun parseDocxNumberingFormats(bytes: ByteArray): Map<Pair<String, Int>, String> {
@@ -313,21 +622,21 @@ object OoxmlParsers {
 
     private fun extractDocxBlocks(
         container: Element,
-        headingStyles: Map<String, Int>,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
         numberingFormats: Map<Pair<String, Int>, String>,
         docRels: Map<String, String>,
         entries: Map<String, ByteArray>,
         listCounters: MutableMap<Pair<String, Int>, Int>,
         outBlocks: MutableList<WordBlock>
     ) {
-        val children = container.childNodes
-        for (i in 0 until children.length) {
-            val node = children.item(i) as? Element ?: continue
+        for (node in directChildrenUnwrapped(container)) {
             when (node.localName ?: node.nodeName.substringAfter(':')) {
                 "p" -> {
                     extractDocxParagraphAndImages(
                         pEl = node,
-                        headingStyles = headingStyles,
+                        styles = styles,
+                        themeColorMap = themeColorMap,
                         numberingFormats = numberingFormats,
                         docRels = docRels,
                         entries = entries,
@@ -336,20 +645,29 @@ object OoxmlParsers {
                     )
                 }
                 "tbl" -> {
-                    val table = parseDocxTable(node, headingStyles, numberingFormats, docRels, entries, listCounters)
+                    val table = parseDocxTable(
+                        tblEl = node,
+                        styles = styles,
+                        themeColorMap = themeColorMap,
+                        numberingFormats = numberingFormats,
+                        docRels = docRels,
+                        entries = entries,
+                        listCounters = listCounters
+                    )
                     if (table != null) outBlocks.add(table)
                 }
                 "sdt" -> {
                     val sdtContent = findFirstChildLocal(node, "sdtContent")
                     if (sdtContent != null) {
                         extractDocxBlocks(
-                            sdtContent,
-                            headingStyles,
-                            numberingFormats,
-                            docRels,
-                            entries,
-                            listCounters,
-                            outBlocks
+                            container = sdtContent,
+                            styles = styles,
+                            themeColorMap = themeColorMap,
+                            numberingFormats = numberingFormats,
+                            docRels = docRels,
+                            entries = entries,
+                            listCounters = listCounters,
+                            outBlocks = outBlocks
                         )
                     }
                 }
@@ -359,7 +677,8 @@ object OoxmlParsers {
 
     private fun extractDocxParagraphAndImages(
         pEl: Element,
-        headingStyles: Map<String, Int>,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
         numberingFormats: Map<Pair<String, Int>, String>,
         docRels: Map<String, String>,
         entries: Map<String, ByteArray>,
@@ -367,31 +686,17 @@ object OoxmlParsers {
         outBlocks: MutableList<WordBlock>
     ) {
         val pPr = findFirstChildLocal(pEl, "pPr")
-        val jcVal = pPr?.let { findFirstChildLocal(it, "jc") }?.attributeLocalOrNs("val")
-        val align = when (jcVal?.lowercase()) {
-            "center" -> DocTextAlign.CENTER
-            "right", "end" -> DocTextAlign.END
-            "both", "distribute" -> DocTextAlign.JUSTIFY
-            else -> DocTextAlign.START
-        }
+        val pStyleId = pPr?.let { findFirstChildLocal(it, "pStyle") }?.attributeLocalOrNs("val")
+            ?: styles.defaultParaStyleId
+        val baseParaStyle = pStyleId?.let { styles.paraStyles[it] } ?: styles.defaultParaStyle
+        val inlineParaStyle = pPr?.let { parseDocxPPr(it, themeColorMap) } ?: DocxParaStyle()
+        val mergedPara = baseParaStyle.merge(inlineParaStyle)
 
-        // Extract embedded images inside drawings or pict elements
-        for (blip in findElementsByLocalName(pEl, "blip")) {
-            val rId = blip.attributeLocalOrNs("embed") ?: blip.attributeLocalOrNs("link")
-            val targetPath = rId?.let { docRels[it] }
-            val imgBytes = targetPath?.let { entries[it] }
-            if (imgBytes != null) {
-                outBlocks.add(WordBlock.ImageBlock(bytes = imgBytes, align = align))
-            }
-        }
+        val align = mergedPara.align ?: DocTextAlign.START
 
-        val pStyle = pPr?.let { findFirstChildLocal(it, "pStyle") }?.attributeLocalOrNs("val")
-        val outlineLvl = pPr?.let { findFirstChildLocal(it, "outlineLvl") }
-            ?.attributeLocalOrNs("val")?.toIntOrNull()
-
-        val headingLevel = pStyle?.let { headingStyles[it] }
-            ?: outlineLvl?.takeIf { it in 0..5 }?.plus(1)
-            ?: pStyle?.let {
+        val headingLevel = mergedPara.headingLevel
+            ?: mergedPara.outlineLevel?.takeIf { it in 0..5 }?.plus(1)
+            ?: pStyleId?.let {
                 when {
                     it.equals("Title", ignoreCase = true) -> 1
                     it.equals("Subtitle", ignoreCase = true) -> 2
@@ -403,44 +708,244 @@ object OoxmlParsers {
             }
 
         var listMarker: String? = null
-        var indentLevel = 0
-        val numPr = pPr?.let { findFirstChildLocal(it, "numPr") }
-        if (numPr != null) {
-            val numId = findFirstChildLocal(numPr, "numId")?.attributeLocalOrNs("val")
-            val ilvl = findFirstChildLocal(numPr, "ilvl")?.attributeLocalOrNs("val")?.toIntOrNull() ?: 0
-            indentLevel = ilvl.coerceIn(0, 5)
-            if (numId != null && numId != "0") {
-                val fmt = numberingFormats[numId to ilvl] ?: "bullet"
-                listMarker = if (fmt == "bullet" || fmt == "none") {
-                    "•"
-                } else {
-                    val nextNum = (listCounters[numId to ilvl] ?: 0) + 1
-                    listCounters[numId to ilvl] = nextNum
-                    formatListCounter(nextNum, fmt)
-                }
+        val indentLevel = (mergedPara.indentLevel ?: 0).coerceIn(0, 5)
+        val numId = mergedPara.numId
+        val ilvl = (mergedPara.ilvl ?: 0).coerceIn(0, 5)
+        if (numId != null && numId != "0") {
+            val fmt = numberingFormats[numId to ilvl] ?: "bullet"
+            listMarker = if (fmt == "bullet" || fmt == "none") {
+                "•"
+            } else {
+                val nextNum = (listCounters[numId to ilvl] ?: 0) + 1
+                listCounters[numId to ilvl] = nextNum
+                formatListCounter(nextNum, fmt)
             }
         }
 
-        val pBg = pPr?.let { findFirstChildLocal(it, "shd") }
-            ?.attributeLocalOrNs("fill")
-            ?.let(::parseWordHexColor)
+        // Extract images and nested text boxes inside drawings/picts (unwrapping AlternateContent so nothing duplicates)
+        val extractedExtraBlocks = mutableListOf<WordBlock>()
+        extractDocxEmbeddedObjects(
+            element = pEl,
+            align = align,
+            styles = styles,
+            themeColorMap = themeColorMap,
+            numberingFormats = numberingFormats,
+            docRels = docRels,
+            entries = entries,
+            listCounters = listCounters,
+            outBlocks = extractedExtraBlocks
+        )
 
-        val spans = extractDocxRuns(pEl)
-        val combinedText = spans.joinToString("") { it.text }
-        if (combinedText.isBlank()) return
-
-        if (headingLevel != null) {
-            outBlocks.add(WordBlock.Heading(level = headingLevel, spans = spans, align = align))
+        val inlineRunDefaults = pPr?.let { findFirstChildLocal(it, "rPr") }
+            ?.let { parseDocxRPr(it, themeColorMap) }
+        val paragraphRunBase = if (inlineRunDefaults != null) {
+            mergedPara.runStyle.merge(inlineRunDefaults)
         } else {
-            outBlocks.add(
-                WordBlock.Paragraph(
-                    spans = spans,
-                    listMarker = listMarker,
-                    indentLevel = indentLevel,
-                    align = align,
-                    backgroundColorArgb = pBg
+            mergedPara.runStyle
+        }
+
+        val spans = extractDocxRuns(
+            container = pEl,
+            baseRunStyle = paragraphRunBase,
+            styles = styles,
+            themeColorMap = themeColorMap
+        )
+        val combinedText = spans.joinToString("") { it.text }
+
+        if (combinedText.isNotBlank()) {
+            if (headingLevel != null) {
+                outBlocks.add(
+                    WordBlock.Heading(
+                        level = headingLevel,
+                        spans = spans,
+                        align = align,
+                        backgroundColorArgb = mergedPara.bgColorArgb,
+                        spacingBeforeDp = mergedPara.spacingBeforeDp ?: 10f,
+                        spacingAfterDp = mergedPara.spacingAfterDp ?: 4f
+                    )
                 )
-            )
+            } else {
+                outBlocks.add(
+                    WordBlock.Paragraph(
+                        spans = spans,
+                        listMarker = listMarker,
+                        indentLevel = indentLevel,
+                        align = align,
+                        backgroundColorArgb = mergedPara.bgColorArgb,
+                        leftBorderColorArgb = mergedPara.leftBorderColorArgb,
+                        spacingBeforeDp = mergedPara.spacingBeforeDp ?: 0f,
+                        spacingAfterDp = mergedPara.spacingAfterDp ?: 6f
+                    )
+                )
+            }
+        }
+        if (mergedPara.bottomBorderColorArgb != null) {
+            outBlocks.add(WordBlock.HorizontalRule)
+        }
+
+        outBlocks.addAll(extractedExtraBlocks)
+    }
+
+    private fun extractDocxEmbeddedObjects(
+        element: Element,
+        align: DocTextAlign,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
+        numberingFormats: Map<Pair<String, Int>, String>,
+        docRels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        listCounters: MutableMap<Pair<String, Int>, Int>,
+        outBlocks: MutableList<WordBlock>
+    ) {
+        fun walk(el: Element) {
+            for (child in directChildrenUnwrapped(el)) {
+                when (child.localName ?: child.nodeName.substringAfter(':')) {
+                    "drawing" -> extractDocxDrawing(child, align, styles, themeColorMap, numberingFormats, docRels, entries, listCounters, outBlocks)
+                    "pict" -> extractDocxPict(child, align, styles, themeColorMap, numberingFormats, docRels, entries, listCounters, outBlocks)
+                    "r", "hyperlink", "ins", "smartTag", "sdt", "sdtContent" -> walk(child)
+                }
+            }
+        }
+        walk(element)
+    }
+
+    private fun extractDocxDrawing(
+        drawingEl: Element,
+        align: DocTextAlign,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
+        numberingFormats: Map<Pair<String, Int>, String>,
+        docRels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        listCounters: MutableMap<Pair<String, Int>, Int>,
+        outBlocks: MutableList<WordBlock>
+    ) {
+        fun walkDrawing(el: Element, extentPt: Pair<Float?, Float?>) {
+            for (child in directChildrenUnwrapped(el)) {
+                val name = child.localName ?: child.nodeName.substringAfter(':')
+                when (name) {
+                    "inline", "anchor" -> {
+                        val extent = findFirstChildLocal(child, "extent")
+                        val wPt = extent?.getAttribute("cx")?.toFloatOrNull()?.div(12_700f)?.takeIf { it > 1f }
+                        val hPt = extent?.getAttribute("cy")?.toFloatOrNull()?.div(12_700f)?.takeIf { it > 1f }
+                        walkDrawing(child, wPt to hPt)
+                    }
+                    "blip" -> {
+                        val rId = child.attributeLocalOrNs("embed") ?: child.attributeLocalOrNs("link")
+                        val targetPath = rId?.let { docRels[it] }
+                        val imgBytes = targetPath?.let { entries[it] }
+                        if (imgBytes != null) {
+                            outBlocks.add(
+                                WordBlock.ImageBlock(
+                                    bytes = imgBytes,
+                                    widthPt = extentPt.first,
+                                    heightPt = extentPt.second,
+                                    align = align
+                                )
+                            )
+                        }
+                    }
+                    "txbxContent" -> {
+                        extractDocxBlocks(
+                            container = child,
+                            styles = styles,
+                            themeColorMap = themeColorMap,
+                            numberingFormats = numberingFormats,
+                            docRels = docRels,
+                            entries = entries,
+                            listCounters = listCounters,
+                            outBlocks = outBlocks
+                        )
+                    }
+                    else -> walkDrawing(child, extentPt)
+                }
+            }
+        }
+        walkDrawing(drawingEl, null to null)
+    }
+
+    private fun extractDocxPict(
+        pictEl: Element,
+        align: DocTextAlign,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
+        numberingFormats: Map<Pair<String, Int>, String>,
+        docRels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        listCounters: MutableMap<Pair<String, Int>, Int>,
+        outBlocks: MutableList<WordBlock>
+    ) {
+        fun walkPict(el: Element, shapeSizePt: Pair<Float?, Float?>) {
+            for (child in directChildrenUnwrapped(el)) {
+                val name = child.localName ?: child.nodeName.substringAfter(':')
+                when (name) {
+                    "shape", "rect", "oval", "roundrect", "group" -> {
+                        val parsedSize = parseVmlStyleSizePt(child.getAttribute("style"))
+                        val nextSize = (parsedSize.first ?: shapeSizePt.first) to (parsedSize.second ?: shapeSizePt.second)
+                        walkPict(child, nextSize)
+                    }
+                    "imagedata" -> {
+                        val rId = child.attributeLocalOrNs("id") ?: child.attributeLocalOrNs("relid")
+                        val targetPath = rId?.let { docRels[it] }
+                        val imgBytes = targetPath?.let { entries[it] }
+                        if (imgBytes != null) {
+                            outBlocks.add(
+                                WordBlock.ImageBlock(
+                                    bytes = imgBytes,
+                                    widthPt = shapeSizePt.first,
+                                    heightPt = shapeSizePt.second,
+                                    align = align
+                                )
+                            )
+                        }
+                    }
+                    "txbxContent" -> {
+                        extractDocxBlocks(
+                            container = child,
+                            styles = styles,
+                            themeColorMap = themeColorMap,
+                            numberingFormats = numberingFormats,
+                            docRels = docRels,
+                            entries = entries,
+                            listCounters = listCounters,
+                            outBlocks = outBlocks
+                        )
+                    }
+                    else -> walkPict(child, shapeSizePt)
+                }
+            }
+        }
+        walkPict(pictEl, null to null)
+    }
+
+    private fun parseVmlStyleSizePt(styleAttr: String?): Pair<Float?, Float?> {
+        if (styleAttr.isNullOrBlank()) return null to null
+        var widthPt: Float? = null
+        var heightPt: Float? = null
+        styleAttr.split(';').forEach { prop ->
+            val parts = prop.split(':')
+            if (parts.size == 2) {
+                val key = parts[0].trim().lowercase()
+                val rawVal = parts[1].trim()
+                val pts = parseCssUnitToPt(rawVal)
+                if (pts != null && pts > 1f) {
+                    if (key == "width") widthPt = pts
+                    else if (key == "height") heightPt = pts
+                }
+            }
+        }
+        return widthPt to heightPt
+    }
+
+    private fun parseCssUnitToPt(value: String): Float? {
+        val v = value.lowercase()
+        return when {
+            v.endsWith("pt") -> v.removeSuffix("pt").toFloatOrNull()
+            v.endsWith("in") -> v.removeSuffix("in").toFloatOrNull()?.times(72f)
+            v.endsWith("cm") -> v.removeSuffix("cm").toFloatOrNull()?.times(28.3465f)
+            v.endsWith("mm") -> v.removeSuffix("mm").toFloatOrNull()?.times(2.83465f)
+            v.endsWith("px") -> v.removeSuffix("px").toFloatOrNull()?.times(0.75f)
+            else -> v.toFloatOrNull()
         }
     }
 
@@ -452,38 +957,27 @@ object OoxmlParsers {
         }
     }
 
-    private fun extractDocxRuns(container: Element): List<RichTextSpan> {
+    private fun extractDocxRuns(
+        container: Element,
+        baseRunStyle: DocxRunStyle,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>
+    ): List<RichTextSpan> {
         val spans = mutableListOf<RichTextSpan>()
         fun walk(el: Element) {
-            val children = el.childNodes
-            for (i in 0 until children.length) {
-                val child = children.item(i) as? Element ?: continue
+            for (child in directChildrenUnwrapped(el)) {
                 when (child.localName ?: child.nodeName.substringAfter(':')) {
                     "r" -> {
                         val rPr = findFirstChildLocal(child, "rPr")
-                        val bold = rPr?.let { isWordToggleOn(it, "b") } == true
-                        val italic = rPr?.let { isWordToggleOn(it, "i") } == true
-                        val underline = rPr?.let {
-                            val u = findFirstChildLocal(it, "u")
-                            u != null && u.attributeLocalOrNs("val") != "none"
-                        } == true
-                        val strike = rPr?.let { isWordToggleOn(it, "strike") } == true
-                        val fontSizeSp = rPr?.let { findFirstChildLocal(it, "sz") }
-                            ?.attributeLocalOrNs("val")?.toFloatOrNull()?.div(2f)?.coerceIn(7f, 72f)
-                        val textColor = rPr?.let { findFirstChildLocal(it, "color") }
-                            ?.attributeLocalOrNs("val")?.let(::parseWordHexColor)
-                        val highlightColor = rPr?.let { findFirstChildLocal(it, "highlight") }
-                            ?.attributeLocalOrNs("val")?.let(::parseNamedHighlightColor)
-                            ?: rPr?.let { findFirstChildLocal(it, "shd") }
-                                ?.attributeLocalOrNs("fill")?.let(::parseWordHexColor)
-                        val fontName = rPr?.let { findFirstChildLocal(it, "rFonts") }
-                            ?.let { it.attributeLocalOrNs("ascii") ?: it.attributeLocalOrNs("hAnsi") }
-                        val fontFamily = classifyFontFamily(fontName)
+                        val rStyleId = rPr?.let { findFirstChildLocal(it, "rStyle") }?.attributeLocalOrNs("val")
+                        val charStyle = rStyleId?.let { styles.charStyles[it] }
+                        val inlineStyle = rPr?.let { parseDocxRPr(it, themeColorMap) } ?: DocxRunStyle()
+                        val effective = baseRunStyle.let {
+                            if (charStyle != null) it.merge(charStyle) else it
+                        }.merge(inlineStyle)
 
                         val sb = StringBuilder()
-                        val rChildren = child.childNodes
-                        for (j in 0 until rChildren.length) {
-                            val rc = rChildren.item(j) as? Element ?: continue
+                        for (rc in directChildrenUnwrapped(child)) {
                             when (rc.localName ?: rc.nodeName.substringAfter(':')) {
                                 "t", "delText" -> sb.append(rc.textContent)
                                 "tab" -> sb.append("    ")
@@ -494,19 +988,33 @@ object OoxmlParsers {
                             spans.add(
                                 RichTextSpan(
                                     text = sb.toString(),
-                                    bold = bold,
-                                    italic = italic,
-                                    underline = underline,
-                                    strikethrough = strike,
-                                    fontSizeSp = fontSizeSp,
-                                    textColorArgb = textColor,
-                                    highlightColorArgb = highlightColor,
-                                    fontFamily = fontFamily
+                                    bold = effective.bold == true,
+                                    italic = effective.italic == true,
+                                    underline = effective.underline == true,
+                                    strikethrough = effective.strike == true,
+                                    fontSizeSp = effective.fontSizeSp,
+                                    textColorArgb = effective.textColorArgb,
+                                    highlightColorArgb = effective.highlightColorArgb,
+                                    fontFamily = effective.fontFamily ?: DocFontFamily.DEFAULT
                                 )
                             )
                         }
                     }
-                    "hyperlink", "ins", "smartTag", "sdt", "sdtContent" -> walk(child)
+                    "oMath", "oMathPara" -> {
+                        val mathText = findElementsByLocalName(child, "t").joinToString("") { it.textContent }
+                        if (mathText.isNotEmpty()) {
+                            spans.add(
+                                RichTextSpan(
+                                    text = mathText,
+                                    italic = true,
+                                    fontSizeSp = baseRunStyle.fontSizeSp,
+                                    textColorArgb = baseRunStyle.textColorArgb,
+                                    fontFamily = DocFontFamily.SERIF
+                                )
+                            )
+                        }
+                    }
+                    "hyperlink", "ins", "smartTag", "sdt", "sdtContent", "fldSimple" -> walk(child)
                 }
             }
         }
@@ -514,67 +1022,109 @@ object OoxmlParsers {
         return mergeAdjacentSpans(spans)
     }
 
-    private fun isWordToggleOn(rPr: Element, tagName: String): Boolean {
-        val el = findFirstChildLocal(rPr, tagName) ?: return false
+    private fun parseWordToggleAttr(rPr: Element, tagName: String): Boolean? {
+        val el = findFirstChildLocal(rPr, tagName) ?: return null
         val valAttr = el.attributeLocalOrNs("val")
         return valAttr == null || (valAttr != "0" && !valAttr.equals("false", ignoreCase = true))
     }
 
     private fun parseDocxTable(
         tblEl: Element,
-        headingStyles: Map<String, Int>,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
         numberingFormats: Map<Pair<String, Int>, String>,
         docRels: Map<String, String>,
         entries: Map<String, ByteArray>,
         listCounters: MutableMap<Pair<String, Int>, Int>
     ): WordBlock.Table? {
+        val tblPr = findFirstChildLocal(tblEl, "tblPr")
+        val tblStyleId = tblPr?.let { findFirstChildLocal(it, "tblStyle") }?.attributeLocalOrNs("val")
+        val styleBorders = tblStyleId?.let { styles.tableBorders[it] } ?: DocxTableBorders()
+        val inlineTblBorders = tblPr?.let { findFirstChildLocal(it, "tblBorders") }
+            ?.let { parseDocxTableBorders(it, themeColorMap) }
+            ?: DocxTableBorders()
+        val effectiveTblBorders = styleBorders.merge(inlineTblBorders)
+        val hasExplicitTableBorderSpec = tblPr?.let { findFirstChildLocal(it, "tblBorders") } != null ||
+            styleBorders != DocxTableBorders()
+
         val tblGrid = findFirstChildLocal(tblEl, "tblGrid")
         val colWidthsPt = tblGrid?.let { grid ->
             findElementsByLocalName(grid, "gridCol").mapNotNull { col ->
-                col.attributeLocalOrNs("w")?.toFloatOrNull()?.div(20f)?.coerceIn(40f, 450f)
+                col.attributeLocalOrNs("w")?.toFloatOrNull()?.div(20f)?.coerceIn(36f, 480f)
             }
         }.orEmpty()
 
+        val trElements = directChildrenUnwrapped(tblEl).filter {
+            (it.localName ?: it.nodeName.substringAfter(':')) == "tr"
+        }
+
         val rows = mutableListOf<DocTableRow>()
-        val children = tblEl.childNodes
-        for (i in 0 until children.length) {
-            val tr = children.item(i) as? Element ?: continue
-            if ((tr.localName ?: tr.nodeName.substringAfter(':')) != "tr") continue
+        val rowCount = trElements.size
+        trElements.forEachIndexed { rowIdx, tr ->
+            val tcElements = directChildrenUnwrapped(tr).filter {
+                (it.localName ?: it.nodeName.substringAfter(':')) == "tc"
+            }
             val rowCells = mutableListOf<DocTableCell>()
-            val trChildren = tr.childNodes
-            for (j in 0 until trChildren.length) {
-                val tc = trChildren.item(j) as? Element ?: continue
-                if ((tc.localName ?: tc.nodeName.substringAfter(':')) != "tc") continue
+            val colCount = tcElements.size
+            tcElements.forEachIndexed { colIdx, tc ->
                 val tcPr = findFirstChildLocal(tc, "tcPr")
-                val bg = tcPr?.let { findFirstChildLocal(it, "shd") }
-                    ?.attributeLocalOrNs("fill")?.let(::parseWordHexColor)
+                val bg = tcPr?.let { findFirstChildLocal(it, "shd") }?.let { shd ->
+                    parseWordHexColor(shd.attributeLocalOrNs("fill"))
+                        ?: resolveWordThemeAttribute(shd, "themeFill", "themeFillTint", "themeFillShade", themeColorMap)
+                }
                 val gridSpan = tcPr?.let { findFirstChildLocal(it, "gridSpan") }
                     ?.attributeLocalOrNs("val")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
 
-                val cellBlocks = mutableListOf<WordBlock>()
-                val tcChildren = tc.childNodes
-                for (k in 0 until tcChildren.length) {
-                    val p = tcChildren.item(k) as? Element ?: continue
-                    if ((p.localName ?: p.nodeName.substringAfter(':')) == "p") {
-                        extractDocxParagraphAndImages(
-                            pEl = p,
-                            headingStyles = headingStyles,
-                            numberingFormats = numberingFormats,
-                            docRels = docRels,
-                            entries = entries,
-                            listCounters = listCounters,
-                            outBlocks = cellBlocks
-                        )
-                    }
+                val vMergeEl = tcPr?.let { findFirstChildLocal(it, "vMerge") }
+                val isVMergeContinue = vMergeEl != null &&
+                    !vMergeEl.attributeLocalOrNs("val").equals("restart", ignoreCase = true)
+
+                val tcBordersEl = tcPr?.let { findFirstChildLocal(it, "tcBorders") }
+                val tcTop = tcBordersEl?.let { parseDocxBorderSide(it, "top", themeColorMap) }
+                val tcBottom = tcBordersEl?.let { parseDocxBorderSide(it, "bottom", themeColorMap) }
+                val tcLeft = tcBordersEl?.let {
+                    parseDocxBorderSide(it, "left", themeColorMap) ?: parseDocxBorderSide(it, "start", themeColorMap)
                 }
+                val tcRight = tcBordersEl?.let {
+                    parseDocxBorderSide(it, "right", themeColorMap) ?: parseDocxBorderSide(it, "end", themeColorMap)
+                }
+
+                val defaultGridColor = if (hasExplicitTableBorderSpec) null else 0xFFCBD5E1.toInt()
+                val topSpec = tcTop ?: if (rowIdx == 0) effectiveTblBorders.top else effectiveTblBorders.insideH
+                val bottomSpec = tcBottom ?: if (rowIdx == rowCount - 1) effectiveTblBorders.bottom else effectiveTblBorders.insideH
+                val leftSpec = tcLeft ?: if (colIdx == 0) effectiveTblBorders.left else effectiveTblBorders.insideV
+                val rightSpec = tcRight ?: if (colIdx == colCount - 1) effectiveTblBorders.right else effectiveTblBorders.insideV
+
+                val borderTop = if (isVMergeContinue) null else if (topSpec != null) (if (topSpec.present) topSpec.colorArgb else null) else defaultGridColor
+                val borderBottom = if (bottomSpec != null) (if (bottomSpec.present) bottomSpec.colorArgb else null) else defaultGridColor
+                val borderLeft = if (leftSpec != null) (if (leftSpec.present) leftSpec.colorArgb else null) else defaultGridColor
+                val borderRight = if (rightSpec != null) (if (rightSpec.present) rightSpec.colorArgb else null) else defaultGridColor
+
+                val cellBlocks = mutableListOf<WordBlock>()
+                extractDocxBlocks(
+                    container = tc,
+                    styles = styles,
+                    themeColorMap = themeColorMap,
+                    numberingFormats = numberingFormats,
+                    docRels = docRels,
+                    entries = entries,
+                    listCounters = listCounters,
+                    outBlocks = cellBlocks
+                )
+
                 rowCells.add(
                     DocTableCell(
                         blocks = cellBlocks.ifEmpty {
                             listOf(WordBlock.Paragraph(spans = listOf(RichTextSpan("")), spacingAfterDp = 0f))
                         },
                         backgroundColorArgb = bg,
-                        borderColorArgb = 0xFFCBD5E1.toInt(),
-                        colSpan = gridSpan
+                        borderColorArgb = borderTop ?: borderBottom ?: borderLeft ?: borderRight,
+                        borderTopArgb = borderTop,
+                        borderBottomArgb = borderBottom,
+                        borderLeftArgb = borderLeft,
+                        borderRightArgb = borderRight,
+                        colSpan = gridSpan,
+                        verticalMergeContinue = isVMergeContinue
                     )
                 )
             }
@@ -604,9 +1154,12 @@ object OoxmlParsers {
 
         val fonts = findFirstChildLocal(root, "fonts")?.let { fontsEl ->
             findElementsByLocalName(fontsEl, "font").map { fEl ->
-                val bold = findFirstChildLocal(fEl, "b") != null
-                val italic = findFirstChildLocal(fEl, "i") != null
-                val underline = findFirstChildLocal(fEl, "u") != null
+                val bEl = findFirstChildLocal(fEl, "b")
+                val bold = bEl != null && bEl.getAttribute("val").let { it != "0" && !it.equals("false", true) }
+                val iEl = findFirstChildLocal(fEl, "i")
+                val italic = iEl != null && iEl.getAttribute("val").let { it != "0" && !it.equals("false", true) }
+                val uEl = findFirstChildLocal(fEl, "u")
+                val underline = uEl != null && uEl.getAttribute("val").let { it != "none" }
                 val sz = findFirstChildLocal(fEl, "sz")?.getAttribute("val")?.toFloatOrNull()?.coerceIn(8f, 48f)
                 val color = findFirstChildLocal(fEl, "color")?.let { resolveDrawingOrExcelColor(it, themeColors) }
                 XlsxFont(bold = bold, italic = italic, underline = underline, fontSizeSp = sz, colorArgb = color)
@@ -683,7 +1236,16 @@ object OoxmlParsers {
     private fun parseXlsxSharedStrings(bytes: ByteArray): List<String> {
         val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return emptyList()
         return findElementsByLocalName(doc.documentElement, "si").map { si ->
-            findElementsByLocalName(si, "t").joinToString("") { it.textContent }
+            val sb = StringBuilder()
+            val children = si.childNodes
+            for (i in 0 until children.length) {
+                val node = children.item(i) as? Element ?: continue
+                when (node.localName ?: node.nodeName.substringAfter(':')) {
+                    "t" -> sb.append(node.textContent.orEmpty())
+                    "r" -> findFirstChildLocal(node, "t")?.let { sb.append(it.textContent.orEmpty()) }
+                }
+            }
+            sb.toString()
         }
     }
 
@@ -863,12 +1425,342 @@ object OoxmlParsers {
 
     // region PPTX helpers
 
-    private fun parseSlideBackground(bytes: ByteArray, themeColors: List<Int>): Int? {
+    private data class PptxRunDefaults(
+        val bold: Boolean? = null,
+        val italic: Boolean? = null,
+        val underline: Boolean? = null,
+        val strike: Boolean? = null,
+        val fontSizePt: Float? = null,
+        val textColorArgb: Int? = null,
+        val fontFamily: DocFontFamily? = null
+    ) {
+        fun merge(over: PptxRunDefaults): PptxRunDefaults = PptxRunDefaults(
+            bold = over.bold ?: bold,
+            italic = over.italic ?: italic,
+            underline = over.underline ?: underline,
+            strike = over.strike ?: strike,
+            fontSizePt = over.fontSizePt ?: fontSizePt,
+            textColorArgb = over.textColorArgb ?: textColorArgb,
+            fontFamily = over.fontFamily ?: fontFamily
+        )
+    }
+
+    private data class PptxParaStyle(
+        val align: DocTextAlign? = null,
+        val isBullet: Boolean? = null,
+        val bulletChar: String? = null,
+        val isAutoNum: Boolean = false,
+        val defRPr: PptxRunDefaults = PptxRunDefaults()
+    ) {
+        fun merge(over: PptxParaStyle): PptxParaStyle = PptxParaStyle(
+            align = over.align ?: align,
+            isBullet = over.isBullet ?: isBullet,
+            bulletChar = over.bulletChar ?: bulletChar,
+            isAutoNum = over.isAutoNum || isAutoNum,
+            defRPr = defRPr.merge(over.defRPr)
+        )
+    }
+
+    private data class PptxBodyProps(
+        val verticalAlign: SlideVerticalAlign = SlideVerticalAlign.TOP,
+        val paddingLeftPt: Float = 4f,
+        val paddingRightPt: Float = 4f,
+        val paddingTopPt: Float = 3f,
+        val paddingBottomPt: Float = 3f,
+        val fontScale: Float = 1f
+    )
+
+    private class PptxPlaceholderTemplate(
+        val bounds: FloatArray?,
+        val listStyles: Map<Int, PptxParaStyle>,
+        val bodyProps: PptxBodyProps?,
+        val backgroundColorArgb: Int?,
+        val borderColorArgb: Int?
+    )
+
+    private data class PptxMasterInfo(
+        val themeMap: Map<String, Int>,
+        val clrMap: Map<String, String>,
+        val backgroundColorArgb: Int?,
+        val titleStyles: Map<Int, PptxParaStyle>,
+        val bodyStyles: Map<Int, PptxParaStyle>,
+        val otherStyles: Map<Int, PptxParaStyle>,
+        val placeholders: Map<Pair<String, String>, PptxPlaceholderTemplate>,
+        val staticElements: List<SlideElement>
+    )
+
+    private data class PptxLayoutInfo(
+        val master: PptxMasterInfo?,
+        val clrMap: Map<String, String>,
+        val themeMap: Map<String, Int>,
+        val backgroundColorArgb: Int?,
+        val showMasterSp: Boolean,
+        val placeholders: Map<Pair<String, String>, PptxPlaceholderTemplate>,
+        val staticElements: List<SlideElement>
+    )
+
+    private data class CoordTransform(
+        val offsetX: Double = 0.0,
+        val offsetY: Double = 0.0,
+        val scaleX: Double = 1.0,
+        val scaleY: Double = 1.0
+    ) {
+        fun mapX(x: Double): Double = offsetX + x * scaleX
+        fun mapY(y: Double): Double = offsetY + y * scaleY
+        fun mapW(w: Double): Double = w * scaleX
+        fun mapH(h: Double): Double = h * scaleY
+
+        fun compose(grpXfrm: Element): CoordTransform {
+            val off = findFirstChildLocal(grpXfrm, "off") ?: return this
+            val ext = findFirstChildLocal(grpXfrm, "ext") ?: return this
+            val chOff = findFirstChildLocal(grpXfrm, "chOff")
+            val chExt = findFirstChildLocal(grpXfrm, "chExt")
+
+            val gx = off.getAttribute("x").toDoubleOrNull() ?: return this
+            val gy = off.getAttribute("y").toDoubleOrNull() ?: return this
+            val gw = ext.getAttribute("cx").toDoubleOrNull()?.takeIf { it > 0.0 } ?: return this
+            val gh = ext.getAttribute("cy").toDoubleOrNull()?.takeIf { it > 0.0 } ?: return this
+
+            val cx = chOff?.getAttribute("x")?.toDoubleOrNull() ?: gx
+            val cy = chOff?.getAttribute("y")?.toDoubleOrNull() ?: gy
+            val cw = chExt?.getAttribute("cx")?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: gw
+            val ch = chExt?.getAttribute("cy")?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: gh
+
+            val childScaleX = (gw / cw) * scaleX
+            val childScaleY = (gh / ch) * scaleY
+            val childOffsetX = offsetX + (gx - cx * (gw / cw)) * scaleX
+            val childOffsetY = offsetY + (gy - cy * (gh / ch)) * scaleY
+
+            return CoordTransform(
+                offsetX = childOffsetX,
+                offsetY = childOffsetY,
+                scaleX = childScaleX,
+                scaleY = childScaleY
+            )
+        }
+    }
+
+    private fun loadPptxMaster(
+        masterPath: String,
+        entries: Map<String, ByteArray>,
+        defaultThemeMap: Map<String, Int>,
+        masterCache: MutableMap<String, PptxMasterInfo>,
+        slideCx: Long,
+        slideCy: Long
+    ): PptxMasterInfo? {
+        masterCache[masterPath]?.let { return it }
+        val bytes = entries[masterPath] ?: return null
         val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return null
-        val bg = findElementsByLocalName(doc.documentElement, "bg").firstOrNull() ?: return null
-        val bgPr = findFirstChildLocal(bg, "bgPr") ?: bg
-        val solidFill = findFirstChildLocal(bgPr, "solidFill") ?: return null
-        return extractDrawingSolidColor(solidFill, themeColors)
+        val root = doc.documentElement
+
+        val masterDir = masterPath.substringBeforeLast('/', "ppt/slideMasters")
+        val masterFileName = masterPath.substringAfterLast('/')
+        val masterRels = entries["$masterDir/_rels/$masterFileName.rels"]
+            ?.let { parseRelationships(it, baseDir = masterDir) }
+            .orEmpty()
+
+        val themePath = masterRels.values.firstOrNull { it.contains("theme/theme") && it.endsWith(".xml") }
+        val themeMap = themePath?.let { entries[it] }?.let(::parseThemeColorMap) ?: defaultThemeMap
+        val clrMap = parseClrMap(findFirstChildLocal(root, "clrMap"))
+        val bg = parseSlideBackground(root, themeMap, clrMap)
+
+        val txStyles = findFirstChildLocal(root, "txStyles")
+        val titleStyles = txStyles?.let { findFirstChildLocal(it, "titleStyle") }
+            ?.let { parseListStyle(it, themeMap, clrMap) }.orEmpty()
+        val bodyStyles = txStyles?.let { findFirstChildLocal(it, "bodyStyle") }
+            ?.let { parseListStyle(it, themeMap, clrMap) }.orEmpty()
+        val otherStyles = txStyles?.let { findFirstChildLocal(it, "otherStyle") }
+            ?.let { parseListStyle(it, themeMap, clrMap) }.orEmpty()
+
+        val placeholders = mutableMapOf<Pair<String, String>, PptxPlaceholderTemplate>()
+        val staticElements = mutableListOf<SlideElement>()
+        val spTree = findElementsByLocalName(root, "spTree").firstOrNull()
+        if (spTree != null) {
+            extractTemplateSpTree(
+                spTree = spTree,
+                rels = masterRels,
+                entries = entries,
+                themeMap = themeMap,
+                clrMap = clrMap,
+                slideCx = slideCx,
+                slideCy = slideCy,
+                transform = CoordTransform(),
+                placeholders = placeholders,
+                staticElements = staticElements
+            )
+        }
+
+        val info = PptxMasterInfo(
+            themeMap = themeMap,
+            clrMap = clrMap,
+            backgroundColorArgb = bg,
+            titleStyles = titleStyles,
+            bodyStyles = bodyStyles,
+            otherStyles = otherStyles,
+            placeholders = placeholders,
+            staticElements = staticElements
+        )
+        masterCache[masterPath] = info
+        return info
+    }
+
+    private fun loadPptxLayout(
+        layoutPath: String,
+        entries: Map<String, ByteArray>,
+        defaultThemeMap: Map<String, Int>,
+        masterCache: MutableMap<String, PptxMasterInfo>,
+        slideCx: Long,
+        slideCy: Long
+    ): PptxLayoutInfo? {
+        val bytes = entries[layoutPath] ?: return null
+        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return null
+        val root = doc.documentElement
+
+        val layoutDir = layoutPath.substringBeforeLast('/', "ppt/slideLayouts")
+        val layoutFileName = layoutPath.substringAfterLast('/')
+        val layoutRels = entries["$layoutDir/_rels/$layoutFileName.rels"]
+            ?.let { parseRelationships(it, baseDir = layoutDir) }
+            .orEmpty()
+
+        val masterPath = layoutRels.values.firstOrNull { it.contains("slideMasters/slideMaster") }
+        val master = masterPath?.let {
+            loadPptxMaster(it, entries, defaultThemeMap, masterCache, slideCx, slideCy)
+        }
+
+        val themeMap = master?.themeMap ?: defaultThemeMap
+        val clrMap = parseClrMapOverride(findFirstChildLocal(root, "clrMapOvr"), master?.clrMap ?: DEFAULT_CLR_MAP)
+        val showMasterSp = root.getAttribute("showMasterSp").let { it.isBlank() || it == "1" || it.equals("true", true) }
+        val bg = parseSlideBackground(root, themeMap, clrMap) ?: master?.backgroundColorArgb
+
+        val placeholders = mutableMapOf<Pair<String, String>, PptxPlaceholderTemplate>()
+        val staticElements = mutableListOf<SlideElement>()
+        val spTree = findElementsByLocalName(root, "spTree").firstOrNull()
+        if (spTree != null) {
+            extractTemplateSpTree(
+                spTree = spTree,
+                rels = layoutRels,
+                entries = entries,
+                themeMap = themeMap,
+                clrMap = clrMap,
+                slideCx = slideCx,
+                slideCy = slideCy,
+                transform = CoordTransform(),
+                placeholders = placeholders,
+                staticElements = staticElements
+            )
+        }
+
+        return PptxLayoutInfo(
+            master = master,
+            clrMap = clrMap,
+            themeMap = themeMap,
+            backgroundColorArgb = bg,
+            showMasterSp = showMasterSp,
+            placeholders = placeholders,
+            staticElements = staticElements
+        )
+    }
+
+    private fun extractTemplateSpTree(
+        spTree: Element,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>,
+        slideCx: Long,
+        slideCy: Long,
+        transform: CoordTransform,
+        placeholders: MutableMap<Pair<String, String>, PptxPlaceholderTemplate>,
+        staticElements: MutableList<SlideElement>
+    ) {
+        for (child in directChildrenUnwrapped(spTree)) {
+            when (child.localName ?: child.nodeName.substringAfter(':')) {
+                "grpSp" -> {
+                    val grpXfrm = findFirstChildLocal(child, "grpSpPr")?.let { findFirstChildLocal(it, "xfrm") }
+                    val nextTransform = if (grpXfrm != null) transform.compose(grpXfrm) else transform
+                    extractTemplateSpTree(
+                        spTree = child,
+                        rels = rels,
+                        entries = entries,
+                        themeMap = themeMap,
+                        clrMap = clrMap,
+                        slideCx = slideCx,
+                        slideCy = slideCy,
+                        transform = nextTransform,
+                        placeholders = placeholders,
+                        staticElements = staticElements
+                    )
+                }
+                "sp" -> {
+                    val phEl = findFirstChildLocal(child, "nvSpPr")
+                        ?.let { findFirstChildLocal(it, "nvPr") }
+                        ?.let { findFirstChildLocal(it, "ph") }
+                    val spPr = findFirstChildLocal(child, "spPr")
+                    val bounds = spPr?.let { extractXfrmBounds(it, slideCx, slideCy, transform) }
+                    val txBody = findFirstChildLocal(child, "txBody")
+                    val lstStyle = txBody?.let { findFirstChildLocal(it, "lstStyle") }
+                        ?.let { parseListStyle(it, themeMap, clrMap) }.orEmpty()
+                    val bodyProps = txBody?.let { findFirstChildLocal(it, "bodyPr") }?.let(::parseBodyProps)
+                    val shapeStyle = findFirstChildLocal(child, "style")
+                    val fill = spPr?.let { extractFillColor(it, shapeStyle, themeMap, clrMap) }
+                    val border = spPr?.let { extractBorderInfo(it, shapeStyle, themeMap, clrMap) }?.first
+
+                    if (phEl != null) {
+                        val phType = phEl.getAttribute("type").ifBlank { "body" }
+                        val phIdx = phEl.getAttribute("idx")
+                        val tpl = PptxPlaceholderTemplate(
+                            bounds = bounds,
+                            listStyles = lstStyle,
+                            bodyProps = bodyProps,
+                            backgroundColorArgb = fill,
+                            borderColorArgb = border
+                        )
+                        placeholders[phType to phIdx] = tpl
+                        if (phIdx.isNotBlank() && !placeholders.containsKey(phType to "")) {
+                            placeholders[phType to ""] = tpl
+                        }
+                    } else {
+                        // Decorative non-placeholder shape on master/layout (header bars, footer graphics, etc.)
+                        val element = parsePptxSpElement(
+                            spEl = child,
+                            themeMap = themeMap,
+                            clrMap = clrMap,
+                            layoutInfo = null,
+                            slideCx = slideCx,
+                            slideCy = slideCy,
+                            transform = transform,
+                            defaultTextColor = resolveSchemeColor("tx1", themeMap, clrMap)
+                        )
+                        if (element != null) {
+                            staticElements.add(element)
+                        }
+                    }
+                }
+                "cxnSp" -> {
+                    parsePptxConnectorElement(child, themeMap, clrMap, slideCx, slideCy, transform)
+                        ?.let(staticElements::add)
+                }
+                "pic" -> {
+                    parsePptxPicElement(child, rels, entries, slideCx, slideCy, transform)
+                        ?.let(staticElements::add)
+                }
+            }
+        }
+    }
+
+    private fun parseSlideBackground(
+        root: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Int? {
+        val cSld = findFirstChildLocal(root, "cSld") ?: root
+        val bg = findFirstChildLocal(cSld, "bg") ?: return null
+        val bgPr = findFirstChildLocal(bg, "bgPr")
+        if (bgPr != null) {
+            return extractFillColor(bgPr, null, themeMap, clrMap)
+        }
+        val bgRef = findFirstChildLocal(bg, "bgRef") ?: return null
+        return extractColorContainer(bgRef, themeMap, clrMap)
     }
 
     private fun parsePptxSlide(
@@ -876,27 +1768,50 @@ object OoxmlParsers {
         slideBytes: ByteArray,
         slideRels: Map<String, String>,
         entries: Map<String, ByteArray>,
-        themeColors: List<Int>,
+        defaultThemeMap: Map<String, Int>,
+        layoutInfo: PptxLayoutInfo?,
         slideCx: Long,
         slideCy: Long,
         slideWidthPt: Float,
         slideHeightPt: Float,
-        fallbackBgColor: Int?,
         notes: String?
     ): SlideData {
         val doc = parseXml(slideBytes)
-        val slideBg = parseSlideBackground(slideBytes, themeColors) ?: fallbackBgColor
-        val elements = mutableListOf<SlideElement>()
+        val root = doc.documentElement
+        val themeMap = layoutInfo?.themeMap ?: defaultThemeMap
+        val clrMap = parseClrMapOverride(
+            findFirstChildLocal(root, "clrMapOvr"),
+            layoutInfo?.clrMap ?: DEFAULT_CLR_MAP
+        )
 
-        val spTree = findElementsByLocalName(doc.documentElement, "spTree").firstOrNull()
+        val slideBg = parseSlideBackground(root, themeMap, clrMap)
+            ?: layoutInfo?.backgroundColorArgb
+
+        val rawTx1 = resolveSchemeColor("tx1", themeMap, clrMap)
+        val defaultTextColor = ensureContrastingTextColor(rawTx1, slideBg)
+
+        val elements = mutableListOf<SlideElement>()
+        val showMasterSp = root.getAttribute("showMasterSp").let { it.isBlank() || it == "1" || it.equals("true", true) }
+        if (showMasterSp && layoutInfo != null) {
+            if (layoutInfo.showMasterSp) {
+                layoutInfo.master?.staticElements?.let { elements.addAll(it) }
+            }
+            elements.addAll(layoutInfo.staticElements)
+        }
+
+        val spTree = findElementsByLocalName(root, "spTree").firstOrNull()
         if (spTree != null) {
             extractSpTreeElements(
                 spTree = spTree,
                 slideRels = slideRels,
                 entries = entries,
-                themeColors = themeColors,
+                themeMap = themeMap,
+                clrMap = clrMap,
+                layoutInfo = layoutInfo,
                 slideCx = slideCx,
                 slideCy = slideCy,
+                transform = CoordTransform(),
+                defaultTextColor = defaultTextColor,
                 outElements = elements
             )
         }
@@ -906,6 +1821,7 @@ object OoxmlParsers {
             widthPt = slideWidthPt,
             heightPt = slideHeightPt,
             backgroundColorArgb = slideBg,
+            defaultTextColorArgb = defaultTextColor,
             elements = elements,
             notes = notes?.takeIf { it.isNotBlank() }
         )
@@ -915,98 +1831,59 @@ object OoxmlParsers {
         spTree: Element,
         slideRels: Map<String, String>,
         entries: Map<String, ByteArray>,
-        themeColors: List<Int>,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>,
+        layoutInfo: PptxLayoutInfo?,
         slideCx: Long,
         slideCy: Long,
+        transform: CoordTransform,
+        defaultTextColor: Int?,
         outElements: MutableList<SlideElement>
     ) {
-        val children = spTree.childNodes
-        for (i in 0 until children.length) {
-            val child = children.item(i) as? Element ?: continue
+        for (child in directChildrenUnwrapped(spTree)) {
             when (child.localName ?: child.nodeName.substringAfter(':')) {
-                "grpSp" -> extractSpTreeElements(child, slideRels, entries, themeColors, slideCx, slideCy, outElements)
+                "grpSp" -> {
+                    val grpXfrm = findFirstChildLocal(child, "grpSpPr")?.let { findFirstChildLocal(it, "xfrm") }
+                    val nextTransform = if (grpXfrm != null) transform.compose(grpXfrm) else transform
+                    extractSpTreeElements(
+                        spTree = child,
+                        slideRels = slideRels,
+                        entries = entries,
+                        themeMap = themeMap,
+                        clrMap = clrMap,
+                        layoutInfo = layoutInfo,
+                        slideCx = slideCx,
+                        slideCy = slideCy,
+                        transform = nextTransform,
+                        defaultTextColor = defaultTextColor,
+                        outElements = outElements
+                    )
+                }
                 "sp" -> {
-                    val spPr = findFirstChildLocal(child, "spPr")
-                    val bounds = spPr?.let { extractXfrmBounds(it, slideCx, slideCy) }
-                    val shapeFill = spPr?.let { findFirstChildLocal(it, "solidFill") }
-                        ?.let { extractDrawingSolidColor(it, themeColors) }
-                    val borderColor = spPr?.let { findFirstChildLocal(it, "ln") }
-                        ?.let { findFirstChildLocal(it, "solidFill") }
-                        ?.let { extractDrawingSolidColor(it, themeColors) }
-
-                    val phType = findFirstChildLocal(child, "nvSpPr")
-                        ?.let { findFirstChildLocal(it, "nvPr") }
-                        ?.let { findFirstChildLocal(it, "ph") }
-                        ?.getAttribute("type")
-                        .orEmpty()
-                    val isTitle = phType == "title" || phType == "ctrTitle"
-
-                    val txBody = findFirstChildLocal(child, "txBody") ?: continue
-                    val paragraphs = mutableListOf<SlideParagraph>()
-                    for (p in findElementsByLocalName(txBody, "p")) {
-                        val spans = extractDrawingRuns(p, themeColors, defaultFontSize = if (isTitle) 26f else null)
-                        val combined = spans.joinToString("") { it.text }
-                        if (combined.isBlank()) continue
-                        val pPr = findFirstChildLocal(p, "pPr")
-                        val level = pPr?.getAttribute("lvl")?.toIntOrNull()?.coerceIn(0, 5) ?: 0
-                        val hasBuNone = pPr?.let { findFirstChildLocal(it, "buNone") } != null
-                        val hasBuChar = pPr?.let { findFirstChildLocal(it, "buChar") }
-                        val isBullet = !isTitle && !hasBuNone && (hasBuChar != null || phType == "body")
-                        val bulletChar = hasBuChar?.getAttribute("char")?.takeIf { it.isNotBlank() } ?: "•"
-                        val align = when (pPr?.getAttribute("algn")?.lowercase()) {
-                            "ctr" -> DocTextAlign.CENTER
-                            "r" -> DocTextAlign.END
-                            "just" -> DocTextAlign.JUSTIFY
-                            else -> if (phType == "ctrTitle") DocTextAlign.CENTER else DocTextAlign.START
-                        }
-                        paragraphs.add(
-                            SlideParagraph(
-                                spans = spans,
-                                align = align,
-                                indentLevel = level,
-                                isBullet = isBullet,
-                                bulletChar = bulletChar
-                            )
-                        )
-                    }
-
-                    if (paragraphs.isNotEmpty() || shapeFill != null) {
-                        outElements.add(
-                            SlideElement.TextShape(
-                                xRatio = bounds?.getOrNull(0),
-                                yRatio = bounds?.getOrNull(1),
-                                wRatio = bounds?.getOrNull(2),
-                                hRatio = bounds?.getOrNull(3),
-                                backgroundColorArgb = shapeFill,
-                                borderColorArgb = borderColor,
-                                paragraphs = paragraphs
-                            )
-                        )
-                    }
+                    parsePptxSpElement(
+                        spEl = child,
+                        themeMap = themeMap,
+                        clrMap = clrMap,
+                        layoutInfo = layoutInfo,
+                        slideCx = slideCx,
+                        slideCy = slideCy,
+                        transform = transform,
+                        defaultTextColor = defaultTextColor
+                    )?.let(outElements::add)
+                }
+                "cxnSp" -> {
+                    parsePptxConnectorElement(child, themeMap, clrMap, slideCx, slideCy, transform)
+                        ?.let(outElements::add)
                 }
                 "pic" -> {
-                    val spPr = findFirstChildLocal(child, "spPr")
-                    val bounds = spPr?.let { extractXfrmBounds(it, slideCx, slideCy) }
-                    val blip = findElementsByLocalName(child, "blip").firstOrNull()
-                    val rId = blip?.attributeLocalOrNs("embed") ?: blip?.attributeLocalOrNs("link")
-                    val targetPath = rId?.let { slideRels[it] }
-                    val imgBytes = targetPath?.let { entries[it] }
-                    if (imgBytes != null) {
-                        outElements.add(
-                            SlideElement.ImageElement(
-                                xRatio = bounds?.getOrNull(0),
-                                yRatio = bounds?.getOrNull(1),
-                                wRatio = bounds?.getOrNull(2),
-                                hRatio = bounds?.getOrNull(3),
-                                bytes = imgBytes
-                            )
-                        )
-                    }
+                    parsePptxPicElement(child, slideRels, entries, slideCx, slideCy, transform)
+                        ?.let(outElements::add)
                 }
                 "graphicFrame" -> {
-                    val xfrmParent = findFirstChildLocal(child, "xfrm")?.let { extractDirectXfrmBounds(it, slideCx, slideCy) }
+                    val xfrmParent = findFirstChildLocal(child, "xfrm")
+                        ?.let { extractDirectXfrmBounds(it, slideCx, slideCy, transform) }
                     for (tbl in findElementsByLocalName(child, "tbl")) {
-                        val rows = parseDrawingTable(tbl, themeColors)
+                        val (rows, colWidthsPt) = parseDrawingTable(tbl, themeMap, clrMap)
                         if (rows.isNotEmpty()) {
                             outElements.add(
                                 SlideElement.TableElement(
@@ -1014,7 +1891,8 @@ object OoxmlParsers {
                                     yRatio = xfrmParent?.getOrNull(1),
                                     wRatio = xfrmParent?.getOrNull(2),
                                     hRatio = xfrmParent?.getOrNull(3),
-                                    rows = rows
+                                    rows = rows,
+                                    columnWidthsPt = colWidthsPt
                                 )
                             )
                         }
@@ -1024,24 +1902,424 @@ object OoxmlParsers {
         }
     }
 
-    private fun extractXfrmBounds(spPr: Element, slideCx: Long, slideCy: Long): FloatArray? {
-        val xfrm = findFirstChildLocal(spPr, "xfrm") ?: return null
-        return extractDirectXfrmBounds(xfrm, slideCx, slideCy)
+    private fun parsePptxSpElement(
+        spEl: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>,
+        layoutInfo: PptxLayoutInfo?,
+        slideCx: Long,
+        slideCy: Long,
+        transform: CoordTransform,
+        defaultTextColor: Int?
+    ): SlideElement.TextShape? {
+        val phEl = findFirstChildLocal(spEl, "nvSpPr")
+            ?.let { findFirstChildLocal(it, "nvPr") }
+            ?.let { findFirstChildLocal(it, "ph") }
+        val phType = phEl?.getAttribute("type").orEmpty()
+        val phIdx = phEl?.getAttribute("idx").orEmpty()
+        val isPlaceholder = phEl != null
+        val isTitle = phType == "title" || phType == "ctrTitle"
+        val isFooterOrSlideNum = phType == "sldNum" || phType == "dt" || phType == "ftr"
+
+        val layoutTpl = if (isPlaceholder && layoutInfo != null) {
+            val lookupType = phType.ifBlank { "body" }
+            layoutInfo.placeholders[lookupType to phIdx]
+                ?: layoutInfo.placeholders[lookupType to ""]
+                ?: if (phIdx.isNotBlank()) layoutInfo.placeholders.entries.firstOrNull { it.key.second == phIdx }?.value else null
+        } else null
+
+        val masterTpl = if (isPlaceholder && layoutInfo?.master != null) {
+            val lookupType = phType.ifBlank { "body" }
+            layoutInfo.master.placeholders[lookupType to phIdx]
+                ?: layoutInfo.master.placeholders[lookupType to ""]
+        } else null
+
+        val masterTxStyles = when {
+            isTitle -> layoutInfo?.master?.titleStyles.orEmpty()
+            phType == "body" || phType == "subTitle" -> layoutInfo?.master?.bodyStyles.orEmpty()
+            else -> layoutInfo?.master?.otherStyles.orEmpty()
+        }
+
+        val spPr = findFirstChildLocal(spEl, "spPr")
+        val bounds = spPr?.let { extractXfrmBounds(it, slideCx, slideCy, transform) }
+            ?: layoutTpl?.bounds
+            ?: masterTpl?.bounds
+
+        val shapeStyle = findFirstChildLocal(spEl, "style")
+        val shapeFill = spPr?.let { extractFillColor(it, shapeStyle, themeMap, clrMap) }
+            ?: layoutTpl?.backgroundColorArgb
+            ?: masterTpl?.backgroundColorArgb
+
+        val borderInfo = spPr?.let { extractBorderInfo(it, shapeStyle, themeMap, clrMap) }
+        val borderColor = borderInfo?.first ?: layoutTpl?.borderColorArgb ?: masterTpl?.borderColorArgb
+        val borderWidthDp = borderInfo?.second ?: 1f
+
+        val prstGeom = spPr?.let { findFirstChildLocal(it, "prstGeom") }?.getAttribute("prst").orEmpty()
+        val isOval = prstGeom.equals("ellipse", ignoreCase = true)
+        val cornerRadiusDp = when {
+            prstGeom.equals("roundRect", ignoreCase = true) -> 10f
+            prstGeom.equals("rect", ignoreCase = true) -> 0f
+            else -> 4f
+        }
+
+        val txBody = findFirstChildLocal(spEl, "txBody")
+        val bodyProps = txBody?.let { findFirstChildLocal(it, "bodyPr") }?.let(::parseBodyProps)
+            ?: layoutTpl?.bodyProps
+            ?: masterTpl?.bodyProps
+            ?: PptxBodyProps()
+
+        val shapeLstStyle = txBody?.let { findFirstChildLocal(it, "lstStyle") }
+            ?.let { parseListStyle(it, themeMap, clrMap) }
+            .orEmpty()
+
+        val paragraphs = mutableListOf<SlideParagraph>()
+        val autoNumCounters = mutableMapOf<Int, Int>()
+
+        if (txBody != null) {
+            val shapeDefaultFont = when {
+                isTitle -> 28f
+                phType == "subTitle" -> 20f
+                isFooterOrSlideNum -> 11f
+                else -> null
+            }
+
+            val shapeTextContrastFallback = if (shapeFill != null) {
+                ensureContrastingTextColor(defaultTextColor, shapeFill)
+            } else {
+                defaultTextColor
+            }
+
+            for (p in directChildrenUnwrapped(txBody).filter { (it.localName ?: it.nodeName.substringAfter(':')) == "p" }) {
+                val pPr = findFirstChildLocal(p, "pPr")
+                val level = pPr?.getAttribute("lvl")?.toIntOrNull()?.coerceIn(0, 8) ?: 0
+
+                val masterLevelStyle = masterTxStyles[level] ?: PptxParaStyle()
+                val masterPhLevelStyle = masterTpl?.listStyles?.get(level) ?: PptxParaStyle()
+                val layoutPhLevelStyle = layoutTpl?.listStyles?.get(level) ?: PptxParaStyle()
+                val shapeLevelStyle = shapeLstStyle[level] ?: PptxParaStyle()
+                val inlineParaStyle = pPr?.let { parsePptxPPr(it, themeMap, clrMap) } ?: PptxParaStyle()
+
+                val effectivePara = masterLevelStyle
+                    .merge(masterPhLevelStyle)
+                    .merge(layoutPhLevelStyle)
+                    .merge(shapeLevelStyle)
+                    .merge(inlineParaStyle)
+
+                val fontDefault = effectivePara.defRPr.fontSizePt ?: shapeDefaultFont
+                val defaultRunColor = effectivePara.defRPr.textColorArgb ?: shapeTextContrastFallback
+
+                val spans = extractDrawingRuns(
+                    pEl = p,
+                    themeMap = themeMap,
+                    clrMap = clrMap,
+                    inheritedDefaults = effectivePara.defRPr.copy(
+                        fontSizePt = fontDefault,
+                        textColorArgb = defaultRunColor
+                    ),
+                    fontScaleMultiplier = bodyProps.fontScale
+                )
+                val combined = spans.joinToString("") { it.text }
+                if (combined.isBlank()) continue
+
+                val hasBuNone = pPr?.let { findFirstChildLocal(it, "buNone") } != null
+                val isBullet = !isTitle && !isFooterOrSlideNum && !hasBuNone && (
+                    effectivePara.isBullet == true ||
+                        (effectivePara.isBullet == null && phType == "body")
+                    )
+                val bulletChar = when {
+                    effectivePara.isAutoNum -> {
+                        val next = (autoNumCounters[level] ?: 0) + 1
+                        autoNumCounters[level] = next
+                        "$next."
+                    }
+                    else -> effectivePara.bulletChar ?: "•"
+                }
+
+                val align = effectivePara.align
+                    ?: if (phType == "ctrTitle") DocTextAlign.CENTER else DocTextAlign.START
+
+                paragraphs.add(
+                    SlideParagraph(
+                        spans = spans,
+                        align = align,
+                        indentLevel = level.coerceIn(0, 5),
+                        isBullet = isBullet,
+                        bulletChar = bulletChar
+                    )
+                )
+            }
+        }
+
+        if (paragraphs.isEmpty() && shapeFill == null && borderColor == null) return null
+
+        return SlideElement.TextShape(
+            xRatio = bounds?.getOrNull(0),
+            yRatio = bounds?.getOrNull(1),
+            wRatio = bounds?.getOrNull(2),
+            hRatio = bounds?.getOrNull(3),
+            backgroundColorArgb = shapeFill,
+            borderColorArgb = borderColor,
+            borderWidthDp = borderWidthDp,
+            cornerRadiusDp = cornerRadiusDp,
+            isOval = isOval,
+            verticalAlign = bodyProps.verticalAlign,
+            paddingLeftPt = bodyProps.paddingLeftPt,
+            paddingRightPt = bodyProps.paddingRightPt,
+            paddingTopPt = bodyProps.paddingTopPt,
+            paddingBottomPt = bodyProps.paddingBottomPt,
+            paragraphs = paragraphs
+        )
     }
 
-    private fun extractDirectXfrmBounds(xfrm: Element, slideCx: Long, slideCy: Long): FloatArray? {
+    private fun parsePptxConnectorElement(
+        cxnEl: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>,
+        slideCx: Long,
+        slideCy: Long,
+        transform: CoordTransform
+    ): SlideElement.TextShape? {
+        val spPr = findFirstChildLocal(cxnEl, "spPr") ?: return null
+        val bounds = extractXfrmBounds(spPr, slideCx, slideCy, transform) ?: return null
+        val styleEl = findFirstChildLocal(cxnEl, "style")
+        val borderInfo = extractBorderInfo(spPr, styleEl, themeMap, clrMap) ?: return null
+        val lineColor = borderInfo.first
+
+        // Ensure hairline connectors remain visible on thin lines
+        val wRatio = bounds[2].coerceAtLeast(0.004f)
+        val hRatio = bounds[3].coerceAtLeast(0.004f)
+
+        return SlideElement.TextShape(
+            xRatio = bounds[0],
+            yRatio = bounds[1],
+            wRatio = wRatio,
+            hRatio = hRatio,
+            backgroundColorArgb = lineColor,
+            cornerRadiusDp = 0f,
+            paddingLeftPt = 0f,
+            paddingRightPt = 0f,
+            paddingTopPt = 0f,
+            paddingBottomPt = 0f,
+            paragraphs = emptyList()
+        )
+    }
+
+    private fun parsePptxPicElement(
+        picEl: Element,
+        rels: Map<String, String>,
+        entries: Map<String, ByteArray>,
+        slideCx: Long,
+        slideCy: Long,
+        transform: CoordTransform
+    ): SlideElement.ImageElement? {
+        val spPr = findFirstChildLocal(picEl, "spPr")
+        val bounds = spPr?.let { extractXfrmBounds(it, slideCx, slideCy, transform) }
+        val blip = findElementsByLocalName(picEl, "blip").firstOrNull()
+        val rId = blip?.attributeLocalOrNs("embed") ?: blip?.attributeLocalOrNs("link")
+        val targetPath = rId?.let { rels[it] }
+        val imgBytes = targetPath?.let { entries[it] } ?: return null
+        return SlideElement.ImageElement(
+            xRatio = bounds?.getOrNull(0),
+            yRatio = bounds?.getOrNull(1),
+            wRatio = bounds?.getOrNull(2),
+            hRatio = bounds?.getOrNull(3),
+            bytes = imgBytes
+        )
+    }
+
+    private fun parseListStyle(
+        lstStyleEl: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Map<Int, PptxParaStyle> {
+        val map = mutableMapOf<Int, PptxParaStyle>()
+        for (lvl in 1..9) {
+            val lvlEl = findFirstChildLocal(lstStyleEl, "lvl${lvl}pPr") ?: continue
+            map[lvl - 1] = parsePptxPPr(lvlEl, themeMap, clrMap)
+        }
+        return map
+    }
+
+    private fun parsePptxPPr(
+        pPr: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): PptxParaStyle {
+        val align = when (pPr.getAttribute("algn").lowercase()) {
+            "ctr" -> DocTextAlign.CENTER
+            "r" -> DocTextAlign.END
+            "just" -> DocTextAlign.JUSTIFY
+            "l" -> DocTextAlign.START
+            else -> null
+        }
+        val hasBuNone = findFirstChildLocal(pPr, "buNone") != null
+        val buCharEl = findFirstChildLocal(pPr, "buChar")
+        val buAutoNum = findFirstChildLocal(pPr, "buAutoNum") != null
+        val isBullet = when {
+            hasBuNone -> false
+            buCharEl != null || buAutoNum -> true
+            else -> null
+        }
+        val bulletChar = buCharEl?.getAttribute("char")?.takeIf { it.isNotBlank() }
+        val defRPr = findFirstChildLocal(pPr, "defRPr")?.let { parsePptxRPr(it, themeMap, clrMap) }
+            ?: PptxRunDefaults()
+
+        return PptxParaStyle(
+            align = align,
+            isBullet = isBullet,
+            bulletChar = bulletChar,
+            isAutoNum = buAutoNum,
+            defRPr = defRPr
+        )
+    }
+
+    private fun parsePptxRPr(
+        rPr: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): PptxRunDefaults {
+        val bAttr = rPr.getAttribute("b")
+        val bold = when {
+            bAttr == "1" || bAttr.equals("true", true) -> true
+            bAttr == "0" || bAttr.equals("false", true) -> false
+            else -> null
+        }
+        val iAttr = rPr.getAttribute("i")
+        val italic = when {
+            iAttr == "1" || iAttr.equals("true", true) -> true
+            iAttr == "0" || iAttr.equals("false", true) -> false
+            else -> null
+        }
+        val uAttr = rPr.getAttribute("u")
+        val underline = when {
+            uAttr.isNotEmpty() && uAttr != "none" -> true
+            uAttr == "none" -> false
+            else -> null
+        }
+        val strikeAttr = rPr.getAttribute("strike")
+        val strike = when {
+            strikeAttr.isNotEmpty() && strikeAttr != "noStrike" -> true
+            strikeAttr == "noStrike" -> false
+            else -> null
+        }
+        val szPt = rPr.getAttribute("sz").toFloatOrNull()?.div(100f)?.coerceIn(7f, 72f)
+        val color = findFirstChildLocal(rPr, "solidFill")?.let { extractDrawingSolidColor(it, themeMap, clrMap) }
+        val latinFont = findFirstChildLocal(rPr, "latin")?.getAttribute("typeface")?.takeIf { it.isNotBlank() }
+        return PptxRunDefaults(
+            bold = bold,
+            italic = italic,
+            underline = underline,
+            strike = strike,
+            fontSizePt = szPt,
+            textColorArgb = color,
+            fontFamily = latinFont?.let(::classifyFontFamily)
+        )
+    }
+
+    private fun parseBodyProps(bodyPr: Element): PptxBodyProps {
+        val vAlign = when (bodyPr.getAttribute("anchor").lowercase()) {
+            "ctr" -> SlideVerticalAlign.CENTER
+            "b" -> SlideVerticalAlign.BOTTOM
+            else -> SlideVerticalAlign.TOP
+        }
+        val lIns = bodyPr.getAttribute("lIns").toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 4f
+        val rIns = bodyPr.getAttribute("rIns").toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 4f
+        val tIns = bodyPr.getAttribute("tIns").toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 3f
+        val bIns = bodyPr.getAttribute("bIns").toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 3f
+        val normAutofit = findFirstChildLocal(bodyPr, "normAutofit")
+        val fontScale = normAutofit?.getAttribute("fontScale")?.toFloatOrNull()
+            ?.div(100_000f)?.coerceIn(0.45f, 1.0f) ?: 1f
+        return PptxBodyProps(
+            verticalAlign = vAlign,
+            paddingLeftPt = lIns,
+            paddingRightPt = rIns,
+            paddingTopPt = tIns,
+            paddingBottomPt = bIns,
+            fontScale = fontScale
+        )
+    }
+
+    private fun extractFillColor(
+        spPr: Element,
+        styleEl: Element?,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Int? {
+        if (findFirstChildLocal(spPr, "noFill") != null) return null
+        findFirstChildLocal(spPr, "solidFill")?.let {
+            return extractDrawingSolidColor(it, themeMap, clrMap)
+        }
+        findFirstChildLocal(spPr, "gradFill")?.let { grad ->
+            val stops = findElementsByLocalName(grad, "gs")
+            val chosen = stops.getOrNull(stops.size / 2) ?: stops.firstOrNull()
+            val stopColor = chosen?.let { extractColorContainer(it, themeMap, clrMap) }
+            if (stopColor != null) return stopColor
+        }
+        val fillRef = styleEl?.let { findFirstChildLocal(it, "fillRef") }
+        if (fillRef != null && fillRef.getAttribute("idx") != "0") {
+            return extractColorContainer(fillRef, themeMap, clrMap)
+        }
+        return null
+    }
+
+    private fun extractBorderInfo(
+        spPr: Element,
+        styleEl: Element?,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Pair<Int, Float>? {
+        val ln = findFirstChildLocal(spPr, "ln")
+        if (ln != null) {
+            if (findFirstChildLocal(ln, "noFill") != null) return null
+            val color = findFirstChildLocal(ln, "solidFill")
+                ?.let { extractDrawingSolidColor(it, themeMap, clrMap) }
+            if (color != null) {
+                val widthDp = ln.getAttribute("w").toFloatOrNull()?.div(12_700f)?.coerceIn(0.5f, 6f) ?: 1f
+                return color to widthDp
+            }
+        }
+        val lnRef = styleEl?.let { findFirstChildLocal(it, "lnRef") }
+        if (lnRef != null && lnRef.getAttribute("idx") != "0") {
+            val color = extractColorContainer(lnRef, themeMap, clrMap)
+            if (color != null) return color to 1f
+        }
+        return null
+    }
+
+    private fun extractXfrmBounds(
+        spPr: Element,
+        slideCx: Long,
+        slideCy: Long,
+        transform: CoordTransform = CoordTransform()
+    ): FloatArray? {
+        val xfrm = findFirstChildLocal(spPr, "xfrm") ?: return null
+        return extractDirectXfrmBounds(xfrm, slideCx, slideCy, transform)
+    }
+
+    private fun extractDirectXfrmBounds(
+        xfrm: Element,
+        slideCx: Long,
+        slideCy: Long,
+        transform: CoordTransform = CoordTransform()
+    ): FloatArray? {
         val off = findFirstChildLocal(xfrm, "off") ?: return null
         val ext = findFirstChildLocal(xfrm, "ext") ?: return null
-        val x = off.getAttribute("x").toFloatOrNull() ?: return null
-        val y = off.getAttribute("y").toFloatOrNull() ?: return null
-        val w = ext.getAttribute("cx").toFloatOrNull() ?: return null
-        val h = ext.getAttribute("cy").toFloatOrNull() ?: return null
+        val x = off.getAttribute("x").toDoubleOrNull() ?: return null
+        val y = off.getAttribute("y").toDoubleOrNull() ?: return null
+        val w = ext.getAttribute("cx").toDoubleOrNull() ?: return null
+        val h = ext.getAttribute("cy").toDoubleOrNull() ?: return null
         if (slideCx <= 0 || slideCy <= 0) return null
+
+        val worldX = transform.mapX(x)
+        val worldY = transform.mapY(y)
+        val worldW = transform.mapW(w)
+        val worldH = transform.mapH(h)
+
         return floatArrayOf(
-            (x / slideCx).coerceIn(0f, 0.98f),
-            (y / slideCy).coerceIn(0f, 0.98f),
-            (w / slideCx).coerceIn(0.04f, 1f),
-            (h / slideCy).coerceIn(0.04f, 1f)
+            (worldX / slideCx).toFloat().coerceIn(0f, 0.98f),
+            (worldY / slideCy).toFloat().coerceIn(0f, 0.98f),
+            (worldW / slideCx).toFloat().coerceIn(0.004f, 1f),
+            (worldH / slideCy).toFloat().coerceIn(0.004f, 1f)
         )
     }
 
@@ -1057,7 +2335,7 @@ object OoxmlParsers {
             if (phType == "sldNum") continue
             val txBody = findFirstChildLocal(sp, "txBody") ?: continue
             for (p in findElementsByLocalName(txBody, "p")) {
-                val text = extractDrawingRuns(p, emptyList()).joinToString("") { it.text }.trim()
+                val text = extractDrawingRuns(p, emptyMap(), DEFAULT_CLR_MAP).joinToString("") { it.text }.trim()
                 if (text.isNotEmpty()) paragraphs.add(text)
             }
         }
@@ -1066,69 +2344,110 @@ object OoxmlParsers {
 
     private fun extractDrawingRuns(
         pEl: Element,
-        themeColors: List<Int>,
-        defaultFontSize: Float? = null
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>,
+        inheritedDefaults: PptxRunDefaults = PptxRunDefaults(),
+        fontScaleMultiplier: Float = 1f
     ): List<RichTextSpan> {
         val spans = mutableListOf<RichTextSpan>()
-        val children = pEl.childNodes
-        for (i in 0 until children.length) {
-            val child = children.item(i) as? Element ?: continue
+        for (child in directChildrenUnwrapped(pEl)) {
             when (child.localName ?: child.nodeName.substringAfter(':')) {
                 "r" -> {
                     val rPr = findFirstChildLocal(child, "rPr")
-                    val bold = rPr?.getAttribute("b") == "1" || rPr?.getAttribute("b").equals("true", true)
-                    val italic = rPr?.getAttribute("i") == "1" || rPr?.getAttribute("i").equals("true", true)
-                    val uAttr = rPr?.getAttribute("u").orEmpty()
-                    val underline = uAttr.isNotEmpty() && uAttr != "none"
-                    val strikeAttr = rPr?.getAttribute("strike").orEmpty()
-                    val strike = strikeAttr.isNotEmpty() && strikeAttr != "noStrike"
-                    val szPt = rPr?.getAttribute("sz")?.toFloatOrNull()?.div(100f)?.coerceIn(8f, 72f)
-                        ?: defaultFontSize
-                    val color = rPr?.let { findFirstChildLocal(it, "solidFill") }
-                        ?.let { extractDrawingSolidColor(it, themeColors) }
+                    val inline = rPr?.let { parsePptxRPr(it, themeMap, clrMap) } ?: PptxRunDefaults()
+                    val effective = inheritedDefaults.merge(inline)
                     val highlight = rPr?.let { findFirstChildLocal(it, "highlight") }
-                        ?.let { extractDrawingSolidColor(it, themeColors) }
-                    val latinFont = rPr?.let { findFirstChildLocal(it, "latin") }?.getAttribute("typeface")
-
+                        ?.let { extractColorContainer(it, themeMap, clrMap) }
+                    val szPt = effective.fontSizePt?.let { (it * fontScaleMultiplier).coerceIn(7f, 72f) }
                     val text = findFirstChildLocal(child, "t")?.textContent.orEmpty()
                     if (text.isNotEmpty()) {
                         spans.add(
                             RichTextSpan(
                                 text = text,
-                                bold = bold,
-                                italic = italic,
-                                underline = underline,
-                                strikethrough = strike,
+                                bold = effective.bold == true,
+                                italic = effective.italic == true,
+                                underline = effective.underline == true,
+                                strikethrough = effective.strike == true,
                                 fontSizeSp = szPt,
-                                textColorArgb = color,
+                                textColorArgb = effective.textColorArgb,
                                 highlightColorArgb = highlight,
-                                fontFamily = classifyFontFamily(latinFont)
+                                fontFamily = effective.fontFamily ?: DocFontFamily.DEFAULT
                             )
                         )
                     }
                 }
                 "br" -> spans.add(RichTextSpan(text = "\n"))
                 "fld" -> {
+                    val rPr = findFirstChildLocal(child, "rPr")
+                    val inline = rPr?.let { parsePptxRPr(it, themeMap, clrMap) } ?: PptxRunDefaults()
+                    val effective = inheritedDefaults.merge(inline)
                     val text = findFirstChildLocal(child, "t")?.textContent.orEmpty()
-                    if (text.isNotEmpty()) spans.add(RichTextSpan(text = text))
+                    if (text.isNotEmpty()) {
+                        spans.add(
+                            RichTextSpan(
+                                text = text,
+                                bold = effective.bold == true,
+                                italic = effective.italic == true,
+                                underline = effective.underline == true,
+                                strikethrough = effective.strike == true,
+                                fontSizeSp = effective.fontSizePt?.let { (it * fontScaleMultiplier).coerceIn(7f, 72f) },
+                                textColorArgb = effective.textColorArgb,
+                                fontFamily = effective.fontFamily ?: DocFontFamily.DEFAULT
+                            )
+                        )
+                    }
                 }
             }
         }
         return mergeAdjacentSpans(spans)
     }
 
-    private fun parseDrawingTable(tblEl: Element, themeColors: List<Int>): List<DocTableRow> {
+    private fun parseDrawingTable(
+        tblEl: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Pair<List<DocTableRow>, List<Float>> {
+        val tblGrid = findFirstChildLocal(tblEl, "tblGrid")
+        val colWidthsPt = tblGrid?.let { grid ->
+            findElementsByLocalName(grid, "gridCol").mapNotNull { col ->
+                col.getAttribute("w").toFloatOrNull()?.div(12_700f)?.coerceIn(28f, 600f)
+            }
+        }.orEmpty()
+
         val rows = mutableListOf<DocTableRow>()
-        for (tr in findElementsByLocalName(tblEl, "tr")) {
+        for (tr in directChildrenUnwrapped(tblEl).filter { (it.localName ?: it.nodeName.substringAfter(':')) == "tr" }) {
             val cells = mutableListOf<DocTableCell>()
-            for (tc in findElementsByLocalName(tr, "tc")) {
+            for (tc in directChildrenUnwrapped(tr).filter { (it.localName ?: it.nodeName.substringAfter(':')) == "tc" }) {
+                if (tc.getAttribute("hMerge") == "1" || tc.getAttribute("hMerge").equals("true", true)) {
+                    continue
+                }
+                val isVMerge = tc.getAttribute("vMerge") == "1" || tc.getAttribute("vMerge").equals("true", true)
+                val gridSpan = tc.getAttribute("gridSpan").toIntOrNull()?.coerceAtLeast(1) ?: 1
+                val rowSpan = tc.getAttribute("rowSpan").toIntOrNull()?.coerceAtLeast(1) ?: 1
+
                 val tcPr = findFirstChildLocal(tc, "tcPr")
-                val bg = tcPr?.let { findFirstChildLocal(it, "solidFill") }
-                    ?.let { extractDrawingSolidColor(it, themeColors) }
+                val bg = tcPr?.let { extractFillColor(it, null, themeMap, clrMap) }
+                val borderTop = if (isVMerge) null else tcPr?.let { findFirstChildLocal(it, "lnT") }?.let { extractLineColor(it, themeMap, clrMap) } ?: 0xFFCBD5E1.toInt()
+                val borderBottom = tcPr?.let { findFirstChildLocal(it, "lnB") }?.let { extractLineColor(it, themeMap, clrMap) } ?: 0xFFCBD5E1.toInt()
+                val borderLeft = tcPr?.let { findFirstChildLocal(it, "lnL") }?.let { extractLineColor(it, themeMap, clrMap) } ?: 0xFFCBD5E1.toInt()
+                val borderRight = tcPr?.let { findFirstChildLocal(it, "lnR") }?.let { extractLineColor(it, themeMap, clrMap) } ?: 0xFFCBD5E1.toInt()
+
                 val cellBlocks = findElementsByLocalName(tc, "p").mapNotNull { p ->
-                    val spans = extractDrawingRuns(p, themeColors)
+                    val pPr = findFirstChildLocal(p, "pPr")
+                    val align = when (pPr?.getAttribute("algn")?.lowercase()) {
+                        "ctr" -> DocTextAlign.CENTER
+                        "r" -> DocTextAlign.END
+                        "just" -> DocTextAlign.JUSTIFY
+                        else -> DocTextAlign.START
+                    }
+                    val spans = extractDrawingRuns(
+                        pEl = p,
+                        themeMap = themeMap,
+                        clrMap = clrMap,
+                        inheritedDefaults = PptxRunDefaults(fontSizePt = 12f)
+                    )
                     if (spans.isEmpty()) null
-                    else WordBlock.Paragraph(spans = spans, spacingAfterDp = 2f)
+                    else WordBlock.Paragraph(spans = spans, align = align, spacingAfterDp = 2f)
                 }
                 cells.add(
                     DocTableCell(
@@ -1136,38 +2455,182 @@ object OoxmlParsers {
                             listOf(WordBlock.Paragraph(spans = listOf(RichTextSpan("")), spacingAfterDp = 0f))
                         },
                         backgroundColorArgb = bg,
-                        borderColorArgb = 0xFFCBD5E1.toInt()
+                        borderColorArgb = 0xFFCBD5E1.toInt(),
+                        borderTopArgb = borderTop,
+                        borderBottomArgb = borderBottom,
+                        borderLeftArgb = borderLeft,
+                        borderRightArgb = borderRight,
+                        colSpan = gridSpan,
+                        rowSpan = rowSpan,
+                        verticalMergeContinue = isVMerge
                     )
                 )
             }
             if (cells.isNotEmpty()) rows.add(DocTableRow(cells))
         }
-        return rows
+        return rows to colWidthsPt
+    }
+
+    private fun extractLineColor(
+        lnEl: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Int? {
+        if (findFirstChildLocal(lnEl, "noFill") != null) return null
+        return findFirstChildLocal(lnEl, "solidFill")?.let { extractDrawingSolidColor(it, themeMap, clrMap) }
     }
 
     // endregion
 
     // region Color & Theme utilities
 
+    private val DEFAULT_CLR_MAP = mapOf(
+        "bg1" to "lt1",
+        "tx1" to "dk1",
+        "bg2" to "lt2",
+        "tx2" to "dk2",
+        "accent1" to "accent1",
+        "accent2" to "accent2",
+        "accent3" to "accent3",
+        "accent4" to "accent4",
+        "accent5" to "accent5",
+        "accent6" to "accent6",
+        "hlink" to "hlink",
+        "folHlink" to "folHlink"
+    )
+
+    private val THEME_COLOR_ORDER = listOf(
+        "lt1", "dk1", "lt2", "dk2",
+        "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
+        "hlink", "folHlink"
+    )
+
+    private fun parseClrMap(clrMapEl: Element?): Map<String, String> {
+        if (clrMapEl == null) return DEFAULT_CLR_MAP
+        val map = DEFAULT_CLR_MAP.toMutableMap()
+        DEFAULT_CLR_MAP.keys.forEach { key ->
+            val mapped = clrMapEl.getAttribute(key)
+            if (mapped.isNotBlank()) map[key] = mapped
+        }
+        return map
+    }
+
+    private fun parseClrMapOverride(clrMapOvrEl: Element?, base: Map<String, String>): Map<String, String> {
+        if (clrMapOvrEl == null) return base
+        val overrideEl = findFirstChildLocal(clrMapOvrEl, "overrideClrMapping") ?: return base
+        val map = base.toMutableMap()
+        DEFAULT_CLR_MAP.keys.forEach { key ->
+            val mapped = overrideEl.getAttribute(key)
+            if (mapped.isNotBlank()) map[key] = mapped
+        }
+        return map
+    }
+
     private fun parseThemeColors(bytes: ByteArray): List<Int> {
-        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return emptyList()
-        val clrScheme = findElementsByLocalName(doc.documentElement, "clrScheme").firstOrNull()
-            ?: return emptyList()
-        val orderedTags = listOf(
-            "lt1", "dk1", "lt2", "dk2",
-            "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
-            "hlink", "folHlink"
-        )
-        return orderedTags.map { tag ->
-            val el = findFirstChildLocal(clrScheme, tag)
-            val srgb = el?.let { findFirstChildLocal(it, "srgbClr") }?.getAttribute("val")
-            val sysClr = el?.let { findFirstChildLocal(it, "sysClr") }?.getAttribute("lastClr")
-            parseRgbHex(srgb ?: sysClr) ?: when (tag) {
+        val map = parseThemeColorMap(bytes)
+        if (map.isEmpty()) return emptyList()
+        return THEME_COLOR_ORDER.map { tag ->
+            map[tag] ?: when (tag) {
                 "lt1" -> 0xFFFFFFFF.toInt()
                 "dk1" -> 0xFF000000.toInt()
                 else -> 0xFF3F51B5.toInt()
             }
         }
+    }
+
+    private fun parseThemeColorMap(bytes: ByteArray): Map<String, Int> {
+        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return emptyMap()
+        val clrScheme = findElementsByLocalName(doc.documentElement, "clrScheme").firstOrNull()
+            ?: return emptyMap()
+        val result = mutableMapOf<String, Int>()
+        for (tag in THEME_COLOR_ORDER) {
+            val el = findFirstChildLocal(clrScheme, tag)
+            val srgb = el?.let { findFirstChildLocal(it, "srgbClr") }?.getAttribute("val")
+            val sysClr = el?.let { findFirstChildLocal(it, "sysClr") }?.getAttribute("lastClr")
+            val resolved = parseRgbHex(srgb ?: sysClr) ?: when (tag) {
+                "lt1" -> 0xFFFFFFFF.toInt()
+                "dk1" -> 0xFF000000.toInt()
+                else -> 0xFF3F51B5.toInt()
+            }
+            result[tag] = resolved
+        }
+        // Convenience Word aliases
+        result["light1"] = result["lt1"] ?: 0xFFFFFFFF.toInt()
+        result["dark1"] = result["dk1"] ?: 0xFF000000.toInt()
+        result["light2"] = result["lt2"] ?: 0xFFF1F5F9.toInt()
+        result["dark2"] = result["dk2"] ?: 0xFF1E293B.toInt()
+        result["background1"] = result["light1"]!!
+        result["text1"] = result["dark1"]!!
+        result["background2"] = result["light2"]!!
+        result["text2"] = result["dark2"]!!
+        result["hyperlink"] = result["hlink"] ?: 0xFF2563EB.toInt()
+        result["followedHyperlink"] = result["folHlink"] ?: 0xFF7C3AED.toInt()
+        return result
+    }
+
+    private fun resolveSchemeColor(
+        schemeName: String,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Int? {
+        val mapped = clrMap[schemeName] ?: schemeName
+        return themeMap[mapped] ?: themeMap[schemeName] ?: when (mapped) {
+            "lt1", "bg1" -> 0xFFFFFFFF.toInt()
+            "dk1", "tx1" -> 0xFF000000.toInt()
+            else -> null
+        }
+    }
+
+    private fun ensureContrastingTextColor(textColorArgb: Int?, bgColorArgb: Int?): Int? {
+        if (bgColorArgb == null) return textColorArgb
+        val bgLum = relativeLuminance(bgColorArgb)
+        val candidate = textColorArgb ?: 0xFF1A1C20.toInt()
+        val txtLum = relativeLuminance(candidate)
+        val brighter = maxOf(bgLum, txtLum)
+        val darker = minOf(bgLum, txtLum)
+        val contrast = (brighter + 0.05) / (darker + 0.05)
+        if (contrast >= 2.2) return textColorArgb
+        return if (bgLum < 0.35) 0xFFFFFFFF.toInt() else 0xFF1A1C20.toInt()
+    }
+
+    private fun relativeLuminance(argb: Int): Double {
+        val r = ((argb ushr 16) and 0xFF) / 255.0
+        val g = ((argb ushr 8) and 0xFF) / 255.0
+        val b = (argb and 0xFF) / 255.0
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    private fun parseWordColorElement(colorEl: Element, themeColorMap: Map<String, Int>): Int? {
+        parseWordHexColor(colorEl.attributeLocalOrNs("val"))?.let { return it }
+        return resolveWordThemeAttribute(colorEl, "themeColor", "themeTint", "themeShade", themeColorMap)
+    }
+
+    private fun resolveWordThemeAttribute(
+        el: Element,
+        colorAttr: String,
+        tintAttr: String,
+        shadeAttr: String,
+        themeColorMap: Map<String, Int>
+    ): Int? {
+        val themeKey = el.attributeLocalOrNs(colorAttr) ?: return null
+        val base = themeColorMap[themeKey] ?: return null
+        val tintHex = el.attributeLocalOrNs(tintAttr)
+        val shadeHex = el.attributeLocalOrNs(shadeAttr)
+        if (tintHex != null) {
+            val tVal = tintHex.toIntOrNull(16)
+            if (tVal != null) {
+                val tint = (1.0 - tVal / 255.0).coerceIn(0.0, 1.0)
+                return applyColorTint(base, tint)
+            }
+        }
+        if (shadeHex != null) {
+            val sVal = shadeHex.toIntOrNull(16)
+            if (sVal != null) {
+                val shade = -(1.0 - sVal / 255.0).coerceIn(0.0, 1.0)
+                return applyColorTint(base, shade)
+            }
+        }
+        return base
     }
 
     private fun resolveDrawingOrExcelColor(colorEl: Element, themeColors: List<Int>): Int? {
@@ -1190,41 +2653,83 @@ object OoxmlParsers {
         return null
     }
 
-    private fun extractDrawingSolidColor(solidFillEl: Element, themeColors: List<Int>): Int? {
-        findFirstChildLocal(solidFillEl, "srgbClr")?.let { srgb ->
+    private fun extractDrawingSolidColor(
+        solidFillEl: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String> = DEFAULT_CLR_MAP
+    ): Int? {
+        return extractColorContainer(solidFillEl, themeMap, clrMap)
+    }
+
+    private fun extractColorContainer(
+        containerEl: Element,
+        themeMap: Map<String, Int>,
+        clrMap: Map<String, String>
+    ): Int? {
+        findFirstChildLocal(containerEl, "srgbClr")?.let { srgb ->
             val base = parseRgbHex(srgb.getAttribute("val")) ?: return null
-            val alpha = findFirstChildLocal(srgb, "alpha")?.getAttribute("val")?.toIntOrNull()
-            return if (alpha != null) {
-                val aByte = ((alpha / 100_000f) * 255f).roundToInt().coerceIn(0, 255)
-                (aByte shl 24) or (base and 0x00FFFFFF)
-            } else base
+            return applyDrawingColorModifiers(base, srgb)
         }
-        findFirstChildLocal(solidFillEl, "schemeClr")?.let { scheme ->
+        findFirstChildLocal(containerEl, "schemeClr")?.let { scheme ->
             val valName = scheme.getAttribute("val")
-            val idx = when (valName) {
-                "lt1", "bg1" -> 0
-                "dk1", "tx1" -> 1
-                "lt2", "bg2" -> 2
-                "dk2", "tx2" -> 3
-                "accent1" -> 4
-                "accent2" -> 5
-                "accent3" -> 6
-                "accent4" -> 7
-                "accent5" -> 8
-                "accent6" -> 9
-                else -> -1
-            }
-            val base = if (idx >= 0) themeColors.getOrNull(idx) else null
-            return base?.let {
-                val lumMod = findFirstChildLocal(scheme, "lumMod")?.getAttribute("val")?.toDoubleOrNull()
-                val lumOff = findFirstChildLocal(scheme, "lumOff")?.getAttribute("val")?.toDoubleOrNull()
-                if (lumMod != null || lumOff != null) {
-                    val tint = ((lumOff ?: 0.0) / 100_000.0).coerceIn(-0.8, 0.8)
-                    applyColorTint(it, tint)
-                } else it
-            }
+            if (valName == "phClr") return null
+            val base = resolveSchemeColor(valName, themeMap, clrMap) ?: return null
+            return applyDrawingColorModifiers(base, scheme)
+        }
+        findFirstChildLocal(containerEl, "sysClr")?.let { sys ->
+            val base = parseRgbHex(sys.getAttribute("lastClr")) ?: return null
+            return applyDrawingColorModifiers(base, sys)
+        }
+        findFirstChildLocal(containerEl, "prstClr")?.let { prst ->
+            val base = parsePresetColor(prst.getAttribute("val")) ?: return null
+            return applyDrawingColorModifiers(base, prst)
         }
         return null
+    }
+
+    private fun applyDrawingColorModifiers(baseArgb: Int, colorNode: Element): Int {
+        var result = baseArgb
+        val lumMod = findFirstChildLocal(colorNode, "lumMod")?.getAttribute("val")?.toDoubleOrNull()
+        val lumOff = findFirstChildLocal(colorNode, "lumOff")?.getAttribute("val")?.toDoubleOrNull()
+        if (lumMod != null || lumOff != null) {
+            val mod = (lumMod ?: 100_000.0) / 100_000.0
+            val off = (lumOff ?: 0.0) / 100_000.0
+            val r = (((result ushr 16) and 0xFF) * mod + 255.0 * off).roundToInt().coerceIn(0, 255)
+            val g = (((result ushr 8) and 0xFF) * mod + 255.0 * off).roundToInt().coerceIn(0, 255)
+            val b = ((result and 0xFF) * mod + 255.0 * off).roundToInt().coerceIn(0, 255)
+            result = (result and 0xFF000000.toInt()) or (r shl 16) or (g shl 8) or b
+        }
+        val tint = findFirstChildLocal(colorNode, "tint")?.getAttribute("val")?.toDoubleOrNull()
+        if (tint != null) {
+            val t = (1.0 - tint / 100_000.0).coerceIn(0.0, 1.0)
+            result = applyColorTint(result, t)
+        }
+        val shade = findFirstChildLocal(colorNode, "shade")?.getAttribute("val")?.toDoubleOrNull()
+        if (shade != null) {
+            val s = -(1.0 - shade / 100_000.0).coerceIn(0.0, 1.0)
+            result = applyColorTint(result, s)
+        }
+        val alpha = findFirstChildLocal(colorNode, "alpha")?.getAttribute("val")?.toIntOrNull()
+        if (alpha != null) {
+            val aByte = ((alpha / 100_000f) * 255f).roundToInt().coerceIn(0, 255)
+            result = (aByte shl 24) or (result and 0x00FFFFFF)
+        }
+        return result
+    }
+
+    private fun parsePresetColor(name: String): Int? {
+        return when (name.lowercase()) {
+            "white" -> 0xFFFFFFFF.toInt()
+            "black" -> 0xFF000000.toInt()
+            "red" -> 0xFFFF0000.toInt()
+            "green" -> 0xFF008000.toInt()
+            "blue" -> 0xFF0000FF.toInt()
+            "yellow" -> 0xFFFFFF00.toInt()
+            "gray", "grey" -> 0xFF808080.toInt()
+            "lightgray", "lightgrey" -> 0xFFD3D3D3.toInt()
+            "darkgray", "darkgrey" -> 0xFFA9A9A9.toInt()
+            else -> null
+        }
     }
 
     private fun applyColorTint(argb: Int, tint: Double): Int {
@@ -1320,6 +2825,27 @@ object OoxmlParsers {
             }
         }
         return stack.joinToString("/")
+    }
+
+    private fun directChildrenUnwrapped(parent: Element): List<Element> {
+        val out = mutableListOf<Element>()
+        val children = parent.childNodes
+        for (i in 0 until children.length) {
+            val node = children.item(i)
+            if (node.nodeType != Node.ELEMENT_NODE) continue
+            val el = node as Element
+            val name = el.localName ?: el.nodeName.substringAfter(':')
+            if (name == "AlternateContent") {
+                val chosen = findFirstChildLocal(el, "Choice")
+                    ?: findFirstChildLocal(el, "Fallback")
+                if (chosen != null) {
+                    out.addAll(directChildrenUnwrapped(chosen))
+                }
+            } else {
+                out.add(el)
+            }
+        }
+        return out
     }
 
     private fun findFirstChildLocal(parent: Element, localName: String): Element? {

@@ -201,8 +201,34 @@ object OpenDocumentParsers {
             ?: throw CorruptedDocumentException("Invalid ODP file: missing content.xml")
 
         val styles = mutableMapOf<String, OdfStyle>()
-        entries["styles.xml"]?.let { styles.putAll(parseOdfStyles(it)) }
+        val stylesDoc = entries["styles.xml"]?.let { bytes ->
+            styles.putAll(parseOdfStyles(bytes))
+            runCatching { parseXml(bytes) }.getOrNull()
+        }
         styles.putAll(parseOdfStyles(contentBytes))
+
+        // Extract actual page dimensions from styles.xml <style:page-layout-properties>
+        var pageWidthCm = 28f
+        var pageHeightCm = 15.75f
+        if (stylesDoc != null) {
+            val layoutProps = findElementsByLocalName(stylesDoc.documentElement, "page-layout-properties").firstOrNull()
+            val wCm = layoutProps?.attributeLocal("page-width")?.let(::parseCmOrPt)
+            val hCm = layoutProps?.attributeLocal("page-height")?.let(::parseCmOrPt)
+            if (wCm != null && wCm > 5f && hCm != null && hCm > 5f) {
+                pageWidthCm = wCm
+                pageHeightCm = hCm
+            }
+        }
+        val pageWidthPt = (pageWidthCm * 28.3465f).coerceIn(360f, 1600f)
+        val pageHeightPt = (pageHeightCm * 28.3465f).coerceIn(270f, 1200f)
+
+        val masterPages = mutableMapOf<String, Element>()
+        if (stylesDoc != null) {
+            for (mp in findElementsByLocalName(stylesDoc.documentElement, "master-page")) {
+                val mpName = mp.attributeLocal("name") ?: continue
+                masterPages[mpName] = mp
+            }
+        }
 
         val doc = parseXml(contentBytes)
         val pages = findElementsByLocalName(doc.documentElement, "page")
@@ -210,89 +236,108 @@ object OpenDocumentParsers {
             throw CorruptedDocumentException("No slides found in ODP file.")
         }
 
-        // Standard ODP 16:9 / 4:3 page dimensions in cm -> convert roughly to pt (28cm x 21cm or 28cm x 15.75cm)
-        val pageWidthCm = 28f
-        val pageHeightCm = 15.75f
+        fun extractOdpElements(
+            container: Element,
+            outElements: MutableList<SlideElement>,
+            skipPlaceholders: Boolean
+        ) {
+            for (child in directElementChildren(container)) {
+                when (child.localNameOrTag()) {
+                    "g" -> extractOdpElements(child, outElements, skipPlaceholders)
+                    "frame", "custom-shape", "rect", "ellipse" -> {
+                        val isPlaceholder = child.attributeLocal("placeholder") == "true" ||
+                            child.attributeLocal("class") != null
+                        if (skipPlaceholders && isPlaceholder) continue
 
-        val slides = pages.mapIndexed { idx, pageEl ->
-            val pageStyle = pageEl.attributeLocal("style-name")?.let { styles[it] }
-            val elements = mutableListOf<SlideElement>()
+                        val x = parseCmOrPt(child.attributeLocal("x"))?.div(pageWidthCm)?.coerceIn(0f, 0.98f)
+                        val y = parseCmOrPt(child.attributeLocal("y"))?.div(pageHeightCm)?.coerceIn(0f, 0.98f)
+                        val w = parseCmOrPt(child.attributeLocal("width"))?.div(pageWidthCm)?.coerceIn(0.02f, 1f)
+                        val h = parseCmOrPt(child.attributeLocal("height"))?.div(pageHeightCm)?.coerceIn(0.02f, 1f)
+                        val frameStyle = child.attributeLocal("style-name")?.let { styles[it] }
 
-            for (child in directElementChildren(pageEl)) {
-                val local = child.localNameOrTag()
-                if (local == "frame") {
-                    val x = parseCmOrPt(child.attributeLocal("x"))?.div(pageWidthCm)?.coerceIn(0f, 0.95f)
-                    val y = parseCmOrPt(child.attributeLocal("y"))?.div(pageHeightCm)?.coerceIn(0f, 0.95f)
-                    val w = parseCmOrPt(child.attributeLocal("width"))?.div(pageWidthCm)?.coerceIn(0.05f, 1f)
-                    val h = parseCmOrPt(child.attributeLocal("height"))?.div(pageHeightCm)?.coerceIn(0.05f, 1f)
-                    val frameStyle = child.attributeLocal("style-name")?.let { styles[it] }
+                        val textBox = findFirstChildLocal(child, "text-box")
+                        val imageEl = findFirstChildLocal(child, "image")
+                        val tableEl = findFirstChildLocal(child, "table")
 
-                    val textBox = findFirstChildLocal(child, "text-box")
-                    val imageEl = findFirstChildLocal(child, "image")
-                    val tableEl = findFirstChildLocal(child, "table")
-
-                    when {
-                        imageEl != null -> {
-                            val href = imageEl.attributeLocal("href")?.trimStart('/')
-                            val imgBytes = href?.let { entries[it] }
-                            if (imgBytes != null) {
-                                elements.add(
-                                    SlideElement.ImageElement(
-                                        xRatio = x,
-                                        yRatio = y,
-                                        wRatio = w,
-                                        hRatio = h,
-                                        bytes = imgBytes
-                                    )
-                                )
-                            }
-                        }
-                        tableEl != null -> {
-                            val rows = parseOdfTableRows(tableEl, styles)
-                            if (rows.isNotEmpty()) {
-                                elements.add(
-                                    SlideElement.TableElement(
-                                        xRatio = x,
-                                        yRatio = y,
-                                        wRatio = w,
-                                        hRatio = h,
-                                        rows = rows
-                                    )
-                                )
-                            }
-                        }
-                        textBox != null -> {
-                            val paragraphs = mutableListOf<SlideParagraph>()
-                            for (pEl in findElementsByLocalName(textBox, "p")) {
-                                val pStyle = pEl.attributeLocal("style-name")?.let { styles[it] } ?: OdfStyle()
-                                val spans = extractOdfSpans(pEl, pStyle, styles)
-                                if (spans.any { it.text.isNotBlank() }) {
-                                    paragraphs.add(
-                                        SlideParagraph(
-                                            spans = spans,
-                                            align = pStyle.align,
-                                            isBullet = pEl.parentNode?.localNameOrTag() == "list-item"
+                        when {
+                            imageEl != null -> {
+                                val href = imageEl.attributeLocal("href")?.trimStart('/')
+                                val imgBytes = href?.let { entries[it] }
+                                if (imgBytes != null) {
+                                    outElements.add(
+                                        SlideElement.ImageElement(
+                                            xRatio = x,
+                                            yRatio = y,
+                                            wRatio = w,
+                                            hRatio = h,
+                                            bytes = imgBytes
                                         )
                                     )
                                 }
                             }
-                            if (paragraphs.isNotEmpty()) {
-                                elements.add(
-                                    SlideElement.TextShape(
-                                        xRatio = x,
-                                        yRatio = y,
-                                        wRatio = w,
-                                        hRatio = h,
-                                        backgroundColorArgb = frameStyle?.bgColorArgb,
-                                        borderColorArgb = frameStyle?.borderColorArgb,
-                                        paragraphs = paragraphs
+                            tableEl != null -> {
+                                val rows = parseOdfTableRows(tableEl, styles)
+                                if (rows.isNotEmpty()) {
+                                    outElements.add(
+                                        SlideElement.TableElement(
+                                            xRatio = x,
+                                            yRatio = y,
+                                            wRatio = w,
+                                            hRatio = h,
+                                            rows = rows
+                                        )
                                     )
-                                )
+                                }
+                            }
+                            else -> {
+                                val textContainer = textBox ?: child
+                                val paragraphs = mutableListOf<SlideParagraph>()
+                                for (txtEl in findElementsByLocalNames(textContainer, setOf("p", "h"))) {
+                                    val isHeading = txtEl.localNameOrTag() == "h"
+                                    val pStyle = txtEl.attributeLocal("style-name")?.let { styles[it] } ?: OdfStyle()
+                                    val effStyle = if (isHeading) pStyle.copy(bold = true) else pStyle
+                                    val spans = extractOdfSpans(txtEl, effStyle, styles)
+                                    if (spans.any { it.text.isNotBlank() }) {
+                                        paragraphs.add(
+                                            SlideParagraph(
+                                                spans = spans,
+                                                align = effStyle.align,
+                                                isBullet = txtEl.parentNode?.localNameOrTag() == "list-item"
+                                            )
+                                        )
+                                    }
+                                }
+                                if (paragraphs.isNotEmpty() || frameStyle?.bgColorArgb != null || frameStyle?.borderColorArgb != null) {
+                                    outElements.add(
+                                        SlideElement.TextShape(
+                                            xRatio = x,
+                                            yRatio = y,
+                                            wRatio = w,
+                                            hRatio = h,
+                                            backgroundColorArgb = frameStyle?.bgColorArgb,
+                                            borderColorArgb = frameStyle?.borderColorArgb,
+                                            isOval = child.localNameOrTag() == "ellipse",
+                                            paragraphs = paragraphs
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+
+        val slides = pages.mapIndexed { idx, pageEl ->
+            val pageStyle = pageEl.attributeLocal("style-name")?.let { styles[it] }
+            val masterPage = pageEl.attributeLocal("master-page-name")?.let { masterPages[it] }
+            val masterStyle = masterPage?.attributeLocal("style-name")?.let { styles[it] }
+
+            val elements = mutableListOf<SlideElement>()
+            if (masterPage != null) {
+                extractOdpElements(masterPage, elements, skipPlaceholders = true)
+            }
+            extractOdpElements(pageEl, elements, skipPlaceholders = false)
 
             val notesEl = findFirstChildLocal(pageEl, "notes")
             val notesText = notesEl?.let { n ->
@@ -304,9 +349,9 @@ object OpenDocumentParsers {
 
             SlideData(
                 slideNumber = idx + 1,
-                widthPt = 960f,
-                heightPt = 540f,
-                backgroundColorArgb = pageStyle?.bgColorArgb,
+                widthPt = pageWidthPt,
+                heightPt = pageHeightPt,
+                backgroundColorArgb = pageStyle?.bgColorArgb ?: masterStyle?.bgColorArgb,
                 elements = elements,
                 notes = notesText
             )
@@ -341,12 +386,19 @@ object OpenDocumentParsers {
                     }
                 }
                 "p" -> {
-                    // Check for embedded images inside paragraph frames
-                    for (imgEl in findElementsByLocalName(el, "image")) {
-                        val href = imgEl.attributeLocal("href")?.trimStart('/')
-                        val imgBytes = href?.let { entries[it] }
-                        if (imgBytes != null) {
-                            outBlocks.add(WordBlock.ImageBlock(bytes = imgBytes))
+                    // Check for embedded images and text-boxes inside frames in the paragraph
+                    for (frameEl in findElementsByLocalName(el, "frame")) {
+                        val wPt = parseCmOrPt(frameEl.attributeLocal("width"))?.times(28.3465f)
+                        val hPt = parseCmOrPt(frameEl.attributeLocal("height"))?.times(28.3465f)
+                        for (imgEl in directChildrenLocal(frameEl, "image")) {
+                            val href = imgEl.attributeLocal("href")?.trimStart('/')
+                            val imgBytes = href?.let { entries[it] }
+                            if (imgBytes != null) {
+                                outBlocks.add(WordBlock.ImageBlock(bytes = imgBytes, widthPt = wPt, heightPt = hPt))
+                            }
+                        }
+                        for (tbEl in directChildrenLocal(frameEl, "text-box")) {
+                            extractOdtChildren(tbEl, styles, entries, indentLevel, outBlocks)
                         }
                     }
                     val pStyle = el.attributeLocal("style-name")?.let { styles[it] } ?: OdfStyle()
@@ -361,6 +413,20 @@ object OpenDocumentParsers {
                                 backgroundColorArgb = pStyle.bgColorArgb
                             )
                         )
+                    }
+                }
+                "frame" -> {
+                    val wPt = parseCmOrPt(el.attributeLocal("width"))?.times(28.3465f)
+                    val hPt = parseCmOrPt(el.attributeLocal("height"))?.times(28.3465f)
+                    for (imgEl in directChildrenLocal(el, "image")) {
+                        val href = imgEl.attributeLocal("href")?.trimStart('/')
+                        val imgBytes = href?.let { entries[it] }
+                        if (imgBytes != null) {
+                            outBlocks.add(WordBlock.ImageBlock(bytes = imgBytes, widthPt = wPt, heightPt = hPt))
+                        }
+                    }
+                    for (tbEl in directChildrenLocal(el, "text-box")) {
+                        extractOdtChildren(tbEl, styles, entries, indentLevel, outBlocks)
                     }
                 }
                 "list" -> {
@@ -502,6 +568,7 @@ object OpenDocumentParsers {
             val cellProps = findFirstChildLocal(styleEl, "table-cell-properties")
             val colProps = findFirstChildLocal(styleEl, "table-column-properties")
             val drawingProps = findFirstChildLocal(styleEl, "drawing-page-properties")
+            val graphicProps = findFirstChildLocal(styleEl, "graphic-properties")
 
             val bold = textProps?.attributeLocal("font-weight").equals("bold", true)
             val italic = textProps?.attributeLocal("font-style").equals("italic", true)
@@ -509,11 +576,14 @@ object OpenDocumentParsers {
             val strike = textProps?.attributeLocal("text-line-through-style")?.let { it != "none" && it.isNotBlank() } == true
             val fontSize = textProps?.attributeLocal("font-size")?.removeSuffix("pt")?.toFloatOrNull()?.coerceIn(8f, 64f)
             val textColor = parseCssHexColor(textProps?.attributeLocal("color"))
+            val graphicFillNone = graphicProps?.attributeLocal("fill")?.equals("none", true) == true
+            val graphicFillColor = if (graphicFillNone) null else graphicProps?.attributeLocal("fill-color")
             val bgColor = parseCssHexColor(
                 textProps?.attributeLocal("background-color")
                     ?: cellProps?.attributeLocal("background-color")
                     ?: paraProps?.attributeLocal("background-color")
                     ?: drawingProps?.attributeLocal("fill-color")
+                    ?: graphicFillColor
             )
             val align = when (paraProps?.attributeLocal("text-align")?.lowercase()) {
                 "center" -> DocTextAlign.CENTER
@@ -521,7 +591,9 @@ object OpenDocumentParsers {
                 "justify" -> DocTextAlign.JUSTIFY
                 else -> DocTextAlign.START
             }
-            val borderColor = parseBorderColor(cellProps?.attributeLocal("border"))
+            val graphicStrokeNone = graphicProps?.attributeLocal("stroke")?.equals("none", true) == true
+            val graphicStrokeColor = if (graphicStrokeNone) null else parseCssHexColor(graphicProps?.attributeLocal("stroke-color"))
+            val borderColor = parseBorderColor(cellProps?.attributeLocal("border")) ?: graphicStrokeColor
             val colWidth = parseCmOrPt(colProps?.attributeLocal("column-width"))?.times(28f)
 
             map[name] = OdfStyle(
@@ -645,6 +717,18 @@ object OpenDocumentParsers {
         fun traverse(el: Element) {
             for (child in directElementChildren(el)) {
                 if (child.localNameOrTag() == localName) result.add(child)
+                traverse(child)
+            }
+        }
+        traverse(root)
+        return result
+    }
+
+    private fun findElementsByLocalNames(root: Element, localNames: Set<String>): List<Element> {
+        val result = mutableListOf<Element>()
+        fun traverse(el: Element) {
+            for (child in directElementChildren(el)) {
+                if (child.localNameOrTag() in localNames) result.add(child)
                 traverse(child)
             }
         }

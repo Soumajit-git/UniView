@@ -25,12 +25,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +45,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -108,6 +112,7 @@ import com.example.uniview.model.RenderedDocument
 import com.example.uniview.model.RichTextSpan
 import com.example.uniview.model.SlideData
 import com.example.uniview.model.SlideElement
+import com.example.uniview.model.SlideVerticalAlign
 import com.example.uniview.model.WordBlock
 import com.example.uniview.model.XpsElement
 import com.example.uniview.model.XpsPageData
@@ -456,6 +461,13 @@ private fun WordBlockItem(block: WordBlock) {
                 3 -> 17.sp
                 else -> 15.sp
             }
+            val bgMod = block.backgroundColorArgb?.let {
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(it))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            } ?: Modifier
+            val fallbackInk = block.backgroundColorArgb?.let { contrastingTextColor(it) } ?: PaperInk
             Text(
                 text = buildRichAnnotatedString(block.spans),
                 style = MaterialTheme.typography.titleLarge.copy(
@@ -463,11 +475,12 @@ private fun WordBlockItem(block: WordBlock) {
                     lineHeight = baseSize * 1.3f,
                     fontWeight = FontWeight.Bold
                 ),
-                color = PaperInk,
+                color = fallbackInk,
                 textAlign = mapComposeTextAlign(block.align),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = block.spacingBeforeDp.dp, bottom = block.spacingAfterDp.dp)
+                    .then(bgMod)
             )
         }
 
@@ -494,6 +507,7 @@ private fun WordBlockItem(block: WordBlock) {
             } else {
                 Modifier
             }
+            val fallbackInk = block.backgroundColorArgb?.let { contrastingTextColor(it) } ?: PaperInk
 
             Row(
                 modifier = Modifier
@@ -511,7 +525,7 @@ private fun WordBlockItem(block: WordBlock) {
                     Text(
                         text = block.listMarker,
                         style = MaterialTheme.typography.bodyLarge,
-                        color = PaperInk,
+                        color = fallbackInk,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .widthIn(min = 24.dp)
@@ -525,7 +539,7 @@ private fun WordBlockItem(block: WordBlock) {
                         lineHeight = 22.sp,
                         fontFamily = if (block.isCodeBlock) FontFamily.Monospace else FontFamily.Default
                     ),
-                    color = PaperInk,
+                    color = fallbackInk,
                     textAlign = mapComposeTextAlign(block.align),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -536,6 +550,8 @@ private fun WordBlockItem(block: WordBlock) {
             EmbeddedByteImage(
                 bytes = block.bytes,
                 align = block.align,
+                widthPt = block.widthPt,
+                heightPt = block.heightPt,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 8.dp)
@@ -564,7 +580,9 @@ private fun WordBlockItem(block: WordBlock) {
 private fun EmbeddedByteImage(
     bytes: ByteArray,
     align: DocTextAlign,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    widthPt: Float? = null,
+    heightPt: Float? = null
 ) {
     val bitmap = remember(bytes) {
         runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
@@ -576,6 +594,24 @@ private fun EmbeddedByteImage(
         else -> Alignment.CenterStart
     }
 
+    val aspect = remember(bitmap, widthPt, heightPt) {
+        if (widthPt != null && heightPt != null && widthPt > 0f && heightPt > 0f) {
+            (widthPt / heightPt).coerceIn(0.15f, 8f)
+        } else if (bitmap.width > 0 && bitmap.height > 0) {
+            (bitmap.width.toFloat() / bitmap.height.toFloat()).coerceIn(0.15f, 8f)
+        } else {
+            1f
+        }
+    }
+
+    val targetMaxDp = remember(bitmap, widthPt) {
+        if (widthPt != null && widthPt > 0f) {
+            widthPt.coerceIn(24f, 560f).dp
+        } else {
+            (bitmap.width / 2f).coerceIn(48f, 560f).dp
+        }
+    }
+
     Box(
         modifier = modifier,
         contentAlignment = alignment
@@ -585,8 +621,9 @@ private fun EmbeddedByteImage(
             contentDescription = "Embedded document image",
             contentScale = ContentScale.Fit,
             modifier = Modifier
-                .widthIn(max = 560.dp)
+                .widthIn(max = targetMaxDp)
                 .fillMaxWidth()
+                .aspectRatio(aspect)
                 .clip(RoundedCornerShape(4.dp))
         )
     }
@@ -596,81 +633,188 @@ private fun EmbeddedByteImage(
 private fun EmbeddedRichTableCard(
     rows: List<DocTableRow>,
     modifier: Modifier = Modifier,
-    columnWidthsPt: List<Float> = emptyList()
+    columnWidthsPt: List<Float> = emptyList(),
+    fontScale: Float = 1f,
+    fitToContainerWidth: Boolean = false
 ) {
     if (rows.isEmpty()) return
     val maxCols = rows.maxOf { row -> row.cells.sumOf { it.colSpan } }.coerceAtLeast(1)
-    val horizontalScroll = rememberScrollState()
+    val hasAnyBorders = remember(rows) {
+        rows.any { row ->
+            row.cells.any { c ->
+                c.borderTopArgb != null || c.borderBottomArgb != null ||
+                    c.borderLeftArgb != null || c.borderRightArgb != null ||
+                    c.borderColorArgb != null
+            }
+        }
+    }
+
+    val desiredColWidths = remember(columnWidthsPt, maxCols, fontScale) {
+        List(maxCols) { idx ->
+            val raw = columnWidthsPt.getOrNull(idx)
+            if (raw != null && raw > 0f) {
+                (raw * fontScale).coerceIn(36f, 480f)
+            } else {
+                (140f * fontScale).coerceIn(48f, 220f)
+            }
+        }
+    }
+    val totalDesired = desiredColWidths.sum().coerceAtLeast(1f)
+    val useWeightedFit = fitToContainerWidth || (maxCols <= 5 && totalDesired <= 520f)
+
+    val outerModifier = if (hasAnyBorders) {
+        modifier
+            .fillMaxWidth()
+            .border(0.75.dp, PaperGridBorder, RoundedCornerShape(4.dp))
+            .clip(RoundedCornerShape(4.dp))
+    } else {
+        modifier.fillMaxWidth()
+    }
+    val scrollModifier = if (useWeightedFit) {
+        Modifier
+    } else {
+        Modifier.horizontalScroll(rememberScrollState())
+    }
+
+    val cellPadH = (8f * fontScale).coerceIn(3f, 12f).dp
+    val cellPadV = (6f * fontScale).coerceIn(2f, 10f).dp
+    val baseFontSize = (13f * fontScale).coerceIn(6.5f, 18f).sp
+    val baseLineHeight = (17f * fontScale).coerceIn(9f, 24f).sp
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .border(1.dp, PaperGridBorder, RoundedCornerShape(4.dp))
-            .horizontalScroll(horizontalScroll)
+        modifier = outerModifier.then(scrollModifier)
     ) {
         rows.forEachIndexed { rowIdx, row ->
-            Row(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+            ) {
                 var colCursor = 0
                 row.cells.forEach { cell ->
                     val span = cell.colSpan.coerceAtLeast(1)
-                    val cellWidthDp = if (columnWidthsPt.isNotEmpty()) {
-                        (0 until span).sumOf { offset ->
-                            columnWidthsPt.getOrElse(colCursor + offset) { 120f }.toDouble()
-                        }.toFloat().coerceIn(72f, 480f).dp
-                    } else {
-                        (148f * span).dp
+                    var spanDesired = 0f
+                    for (offset in 0 until span) {
+                        spanDesired += desiredColWidths.getOrElse(colCursor + offset) { 120f * fontScale }
                     }
                     colCursor += span
 
                     val cellBg = cell.backgroundColorArgb?.let { Color(it) }
-                        ?: if (rowIdx == 0) PaperHeaderBg else PaperBackground
+                        ?: if (hasAnyBorders && rowIdx == 0 && rows.size > 1) PaperHeaderBg else Color.Transparent
+                    val fallbackCellInk = cell.backgroundColorArgb?.let { contrastingTextColor(it) } ?: PaperInk
+
+                    val topBorderColor = cell.borderTopArgb
+                    val bottomBorderColor = cell.borderBottomArgb
+                    val leftBorderColor = cell.borderLeftArgb
+                    val rightBorderColor = cell.borderRightArgb
+
+                    val widthMod = if (useWeightedFit) {
+                        Modifier.weight(spanDesired.coerceAtLeast(1f))
+                    } else {
+                        Modifier.width(spanDesired.dp)
+                    }
 
                     Column(
-                        modifier = Modifier
-                            .width(cellWidthDp)
+                        modifier = widthMod
+                            .fillMaxHeight()
                             .background(cellBg)
-                            .border(0.5.dp, cell.borderColorArgb?.let { Color(it) } ?: PaperGridBorder)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .drawBehind {
+                                val stroke = 0.75.dp.toPx()
+                                topBorderColor?.let {
+                                    drawLine(
+                                        color = Color(it),
+                                        start = Offset(0f, 0f),
+                                        end = Offset(size.width, 0f),
+                                        strokeWidth = stroke
+                                    )
+                                }
+                                bottomBorderColor?.let {
+                                    drawLine(
+                                        color = Color(it),
+                                        start = Offset(0f, size.height),
+                                        end = Offset(size.width, size.height),
+                                        strokeWidth = stroke
+                                    )
+                                }
+                                leftBorderColor?.let {
+                                    drawLine(
+                                        color = Color(it),
+                                        start = Offset(0f, 0f),
+                                        end = Offset(0f, size.height),
+                                        strokeWidth = stroke
+                                    )
+                                }
+                                rightBorderColor?.let {
+                                    drawLine(
+                                        color = Color(it),
+                                        start = Offset(size.width, 0f),
+                                        end = Offset(size.width, size.height),
+                                        strokeWidth = stroke
+                                    )
+                                }
+                            }
+                            .padding(horizontal = cellPadH, vertical = cellPadV),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         cell.blocks.forEach { b ->
                             when (b) {
                                 is WordBlock.Paragraph -> {
                                     Text(
-                                        text = buildRichAnnotatedString(b.spans),
+                                        text = buildRichAnnotatedString(b.spans, fontScale = fontScale),
                                         style = MaterialTheme.typography.bodySmall.copy(
-                                            fontSize = 13.sp,
-                                            lineHeight = 18.sp
+                                            fontSize = baseFontSize,
+                                            lineHeight = baseLineHeight
                                         ),
-                                        color = PaperInk,
+                                        color = fallbackCellInk,
                                         textAlign = mapComposeTextAlign(b.align),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                 }
                                 is WordBlock.Heading -> {
                                     Text(
-                                        text = buildRichAnnotatedString(b.spans),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = PaperInk,
+                                        text = buildRichAnnotatedString(b.spans, fontScale = fontScale),
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = baseFontSize,
+                                            lineHeight = baseLineHeight
+                                        ),
+                                        color = fallbackCellInk,
+                                        textAlign = mapComposeTextAlign(b.align),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                 }
                                 is WordBlock.ImageBlock -> {
-                                    EmbeddedByteImage(bytes = b.bytes, align = b.align)
+                                    EmbeddedByteImage(
+                                        bytes = b.bytes,
+                                        align = b.align,
+                                        widthPt = b.widthPt,
+                                        heightPt = b.heightPt
+                                    )
                                 }
-                                else -> Unit
+                                is WordBlock.Table -> {
+                                    EmbeddedRichTableCard(
+                                        rows = b.rows,
+                                        columnWidthsPt = b.columnWidthsPt,
+                                        fontScale = fontScale,
+                                        fitToContainerWidth = true
+                                    )
+                                }
+                                is WordBlock.HorizontalRule -> {
+                                    HorizontalDivider(thickness = 0.75.dp, color = PaperGridBorder)
+                                }
                             }
                         }
                     }
                 }
                 if (colCursor < maxCols) {
-                    repeat(maxCols - colCursor) {
+                    for (missingIdx in colCursor until maxCols) {
+                        val missingDesired = desiredColWidths.getOrElse(missingIdx) { 120f * fontScale }
+                        val missingMod = if (useWeightedFit) {
+                            Modifier.weight(missingDesired.coerceAtLeast(1f))
+                        } else {
+                            Modifier.width(missingDesired.dp)
+                        }
                         Box(
-                            modifier = Modifier
-                                .width(148.dp)
-                                .background(PaperBackground)
-                                .border(0.5.dp, PaperGridBorder)
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                            modifier = missingMod.fillMaxHeight()
                         )
                     }
                 }
@@ -924,10 +1068,15 @@ fun SpreadsheetDocumentView(
                     }
 
                     itemsIndexed(activeSheet.rows) { rowIdx, row ->
-                        Row(modifier = Modifier.background(PaperBackground)) {
+                        Row(
+                            modifier = Modifier
+                                .height(IntrinsicSize.Min)
+                                .background(PaperBackground)
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .width(52.dp)
+                                    .fillMaxHeight()
                                     .background(PaperHeaderBg)
                                     .border(0.25.dp, PaperGridBorder)
                                     .padding(horizontal = 8.dp, vertical = 10.dp),
@@ -947,6 +1096,7 @@ fun SpreadsheetDocumentView(
                                     Box(
                                         modifier = Modifier
                                             .width(colWidths[cIdx])
+                                            .fillMaxHeight()
                                             .border(0.25.dp, PaperGridBorder)
                                             .padding(horizontal = 10.dp, vertical = 10.dp)
                                     )
@@ -958,6 +1108,7 @@ fun SpreadsheetDocumentView(
                                     Box(
                                         modifier = Modifier
                                             .width(colWidths[cIdx])
+                                            .fillMaxHeight()
                                             .background(
                                                 cell.style.backgroundColorArgb?.let { Color(it) } ?: PaperBackground
                                             )
@@ -988,6 +1139,7 @@ fun SpreadsheetDocumentView(
                                 Box(
                                     modifier = Modifier
                                         .width(totalWidth)
+                                        .fillMaxHeight()
                                         .background(cellBg)
                                         .drawBehind {
                                             val defaultGrid = PaperGridBorder.copy(alpha = 0.65f)
@@ -1173,40 +1325,57 @@ private fun TrueFidelitySlideView(
             ) {
                 val canvasW = maxWidth
                 val canvasH = maxHeight
-                // Scale fonts proportionally to slide width vs standard 960pt slide
-                val fontScale = (canvasW.value / 540f).coerceIn(0.45f, 1.4f)
+                // Scale fonts proportionally to actual slide width in points
+                val fontScale = (canvasW.value / slide.widthPt.coerceAtLeast(360f)).coerceIn(0.30f, 1.5f)
 
-                val allPositioned = slide.elements.isNotEmpty() && slide.elements.all {
+                val positioned = slide.elements.filter {
+                    it.xRatio != null && it.yRatio != null && it.wRatio != null && it.hRatio != null
+                }
+                val unpositioned = slide.elements.filterNot {
                     it.xRatio != null && it.yRatio != null && it.wRatio != null && it.hRatio != null
                 }
 
-                if (allPositioned) {
-                    slide.elements.forEach { element ->
-                        val x = canvasW * (element.xRatio ?: 0f)
-                        val y = canvasH * (element.yRatio ?: 0f)
-                        val w = canvasW * (element.wRatio ?: 0.5f)
-                        val h = canvasH * (element.hRatio ?: 0.3f)
+                positioned.forEach { element ->
+                    val x = canvasW * (element.xRatio ?: 0f)
+                    val y = canvasH * (element.yRatio ?: 0f)
+                    val w = canvasW * (element.wRatio ?: 0.5f)
+                    val h = canvasH * (element.hRatio ?: 0.3f)
 
-                        Box(
-                            modifier = Modifier
-                                .offset(x = x, y = y)
-                                .width(w)
-                                .height(h)
-                                .padding(2.dp)
-                        ) {
-                            SlideElementContent(element = element, fontScale = fontScale)
-                        }
+                    Box(
+                        modifier = Modifier
+                            .offset(x = x, y = y)
+                            .width(w)
+                            .height(h)
+                    ) {
+                        SlideElementContent(
+                            element = element,
+                            fontScale = fontScale,
+                            isPositioned = true,
+                            slideBackgroundColorArgb = slide.backgroundColorArgb,
+                            slideDefaultTextColorArgb = slide.defaultTextColorArgb
+                        )
                     }
-                } else {
+                }
+
+                if (unpositioned.isNotEmpty()) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
-                            .padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .padding(
+                                horizontal = (20f * fontScale).coerceIn(8f, 28f).dp,
+                                vertical = (16f * fontScale).coerceIn(8f, 24f).dp
+                            ),
+                        verticalArrangement = Arrangement.spacedBy((8f * fontScale).coerceIn(4f, 12f).dp)
                     ) {
-                        slide.elements.forEach { element ->
-                            SlideElementContent(element = element, fontScale = fontScale)
+                        unpositioned.forEach { element ->
+                            SlideElementContent(
+                                element = element,
+                                fontScale = fontScale,
+                                isPositioned = false,
+                                slideBackgroundColorArgb = slide.backgroundColorArgb,
+                                slideDefaultTextColorArgb = slide.defaultTextColorArgb
+                            )
                         }
                     }
                 }
@@ -1253,22 +1422,63 @@ private fun TrueFidelitySlideView(
 @Composable
 private fun SlideElementContent(
     element: SlideElement,
-    fontScale: Float
+    fontScale: Float,
+    isPositioned: Boolean,
+    slideBackgroundColorArgb: Int?,
+    slideDefaultTextColorArgb: Int?
 ) {
     when (element) {
         is SlideElement.TextShape -> {
+            val shape = if (element.isOval) {
+                CircleShape
+            } else {
+                RoundedCornerShape((element.cornerRadiusDp * fontScale).coerceAtLeast(0f).dp)
+            }
             val shapeBg = element.backgroundColorArgb?.let { Color(it) } ?: Color.Transparent
             val borderMod = element.borderColorArgb?.let {
-                Modifier.border(1.dp, Color(it), RoundedCornerShape(4.dp))
+                Modifier.border(
+                    width = (element.borderWidthDp * fontScale).coerceIn(0.5f, 6f).dp,
+                    color = Color(it),
+                    shape = shape
+                )
             } ?: Modifier
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(shapeBg, RoundedCornerShape(4.dp))
+            val fallbackTextColor = when {
+                element.backgroundColorArgb != null -> contrastingTextColor(element.backgroundColorArgb)
+                slideDefaultTextColorArgb != null -> Color(slideDefaultTextColorArgb)
+                slideBackgroundColorArgb != null -> contrastingTextColor(slideBackgroundColorArgb)
+                else -> PaperInk
+            }
+
+            val vAlignment = when (element.verticalAlign) {
+                SlideVerticalAlign.TOP -> Alignment.Top
+                SlideVerticalAlign.CENTER -> Alignment.CenterVertically
+                SlideVerticalAlign.BOTTOM -> Alignment.Bottom
+            }
+
+            val padL = (element.paddingLeftPt * fontScale).coerceIn(1f, 32f).dp
+            val padR = (element.paddingRightPt * fontScale).coerceIn(1f, 32f).dp
+            val padT = (element.paddingTopPt * fontScale).coerceIn(1f, 32f).dp
+            val padB = (element.paddingBottomPt * fontScale).coerceIn(1f, 32f).dp
+
+            val containerMod = if (isPositioned) {
+                Modifier
+                    .fillMaxSize()
+                    .background(shapeBg, shape)
                     .then(borderMod)
-                    .padding(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .clip(shape)
+                    .verticalScroll(rememberScrollState())
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .background(shapeBg, shape)
+                    .then(borderMod)
+                    .clip(shape)
+            }
+
+            Column(
+                modifier = containerMod.padding(start = padL, end = padR, top = padT, bottom = padB),
+                verticalArrangement = Arrangement.spacedBy(2.dp, vAlignment)
             ) {
                 element.paragraphs.forEach { para ->
                     val baseSize = (para.spans.firstOrNull()?.fontSizeSp ?: 16f) * fontScale
@@ -1280,18 +1490,18 @@ private fun SlideElementContent(
                         if (para.isBullet) {
                             Text(
                                 text = para.bulletChar,
-                                fontSize = baseSize.coerceIn(9f, 36f).sp,
-                                color = para.spans.firstOrNull()?.textColorArgb?.let { Color(it) } ?: PaperInk,
-                                modifier = Modifier.padding(end = 6.dp)
+                                fontSize = baseSize.coerceIn(6f, 36f).sp,
+                                color = para.spans.firstOrNull()?.textColorArgb?.let { Color(it) } ?: fallbackTextColor,
+                                modifier = Modifier.padding(end = (5f * fontScale).coerceIn(2f, 8f).dp)
                             )
                         }
                         Text(
                             text = buildRichAnnotatedString(para.spans, fontScale = fontScale),
                             style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = baseSize.coerceIn(9f, 36f).sp,
-                                lineHeight = (baseSize * 1.25f).coerceIn(12f, 44f).sp
+                                fontSize = baseSize.coerceIn(6f, 36f).sp,
+                                lineHeight = (baseSize * 1.2f).coerceIn(8f, 44f).sp
                             ),
-                            color = PaperInk,
+                            color = fallbackTextColor,
                             textAlign = mapComposeTextAlign(para.align),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1309,13 +1519,31 @@ private fun SlideElementContent(
                     bitmap = bitmap.asImageBitmap(),
                     contentDescription = "Slide image",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = if (isPositioned) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                    }
                 )
             }
         }
 
         is SlideElement.TableElement -> {
-            EmbeddedRichTableCard(rows = element.rows)
+            EmbeddedRichTableCard(
+                rows = element.rows,
+                columnWidthsPt = element.columnWidthsPt,
+                fontScale = fontScale,
+                fitToContainerWidth = true,
+                modifier = if (isPositioned) {
+                    Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                } else {
+                    Modifier.fillMaxWidth()
+                }
+            )
         }
     }
 }
@@ -1807,7 +2035,7 @@ private fun buildRichAnnotatedString(
                     fontWeight = if (span.bold) FontWeight.Bold else null,
                     fontStyle = if (span.italic) FontStyle.Italic else null,
                     textDecoration = decoration,
-                    fontSize = span.fontSizeSp?.let { (it * fontScale).coerceIn(8f, 72f).sp } ?: androidx.compose.ui.unit.TextUnit.Unspecified,
+                    fontSize = span.fontSizeSp?.let { (it * fontScale).coerceIn(6f, 72f).sp } ?: androidx.compose.ui.unit.TextUnit.Unspecified,
                     color = span.textColorArgb?.let { Color(it) } ?: Color.Unspecified,
                     background = span.highlightColorArgb?.let { Color(it) } ?: Color.Unspecified,
                     fontFamily = fontFamily
@@ -1817,6 +2045,14 @@ private fun buildRichAnnotatedString(
             )
         }
     }
+}
+
+private fun contrastingTextColor(backgroundArgb: Int): Color {
+    val r = android.graphics.Color.red(backgroundArgb) / 255f
+    val g = android.graphics.Color.green(backgroundArgb) / 255f
+    val b = android.graphics.Color.blue(backgroundArgb) / 255f
+    val luminance = 0.2126f * r + 0.7152f * g + 0.0722f * b
+    return if (luminance < 0.45f) Color.White else PaperInk
 }
 
 private fun mapComposeTextAlign(align: DocTextAlign): TextAlign {

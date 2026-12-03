@@ -22,6 +22,8 @@ import org.apache.poi.hssf.usermodel.HSSFFormulaEvaluator
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.apache.poi.hwpf.HWPFDocument
 import org.apache.poi.hwpf.OldWordFileFormatException
+import org.apache.poi.hwpf.model.PicturesTable
+import org.apache.poi.hwpf.usermodel.BorderCode
 import org.apache.poi.poifs.filesystem.POIFSFileSystem
 import org.apache.poi.ss.usermodel.BorderStyle
 import org.apache.poi.ss.usermodel.DataFormatter
@@ -47,6 +49,8 @@ object LegacyOfficeParsers {
             HWPFDocument(ByteArrayInputStream(bytes)).use { document ->
                 val range = document.range
                 val styleSheet = document.styleSheet
+                val picturesTable = runCatching { document.picturesTable }.getOrNull()
+                val emittedPicOffsets = mutableSetOf<Int>()
                 val blocks = mutableListOf<WordBlock>()
                 var idx = 0
 
@@ -56,44 +60,79 @@ object LegacyOfficeParsers {
                         val table = runCatching { range.getTable(paragraph) }.getOrNull()
                         if (table != null) {
                             val rows = mutableListOf<DocTableRow>()
+                            var maxCellWidthsPt = emptyList<Float>()
                             for (r in 0 until table.numRows()) {
                                 val tableRow = table.getRow(r)
                                 val cells = mutableListOf<DocTableCell>()
+                                val rowWidthsPt = mutableListOf<Float>()
                                 for (c in 0 until tableRow.numCells()) {
                                     val cell = tableRow.getCell(c)
-                                    val cellBlocks = (0 until cell.numParagraphs()).mapNotNull { pIdx ->
+                                    val wPt = (cell.width / 20f).takeIf { it > 10f }?.coerceIn(36f, 480f)
+                                    if (wPt != null) rowWidthsPt.add(wPt)
+
+                                    val cellBlocks = mutableListOf<WordBlock>()
+                                    for (pIdx in 0 until cell.numParagraphs()) {
                                         val cp = cell.getParagraph(pIdx)
+                                        val cpAlign = mapDocJustification(cp.justification)
                                         val cSpans = extractDocSpans(cp)
-                                        if (cSpans.isEmpty()) null
-                                        else WordBlock.Paragraph(
-                                            spans = cSpans,
-                                            align = mapDocJustification(cp.justification),
-                                            spacingAfterDp = 2f
+                                        if (cSpans.isNotEmpty()) {
+                                            cellBlocks.add(
+                                                WordBlock.Paragraph(
+                                                    spans = cSpans,
+                                                    align = cpAlign,
+                                                    spacingAfterDp = 2f
+                                                )
+                                            )
+                                        }
+                                        extractInlineDocPictures(
+                                            paragraph = cp,
+                                            picturesTable = picturesTable,
+                                            align = cpAlign,
+                                            emittedPicOffsets = emittedPicOffsets,
+                                            outBlocks = cellBlocks
                                         )
                                     }
+
+                                    val topB = mapHwpfBorder(cell.brcTop)
+                                    val botB = mapHwpfBorder(cell.brcBottom)
+                                    val leftB = mapHwpfBorder(cell.brcLeft)
+                                    val rightB = mapHwpfBorder(cell.brcRight)
+                                    val hasExplicitNone = isExplicitlyNoBorder(cell.brcTop) &&
+                                        isExplicitlyNoBorder(cell.brcBottom) &&
+                                        isExplicitlyNoBorder(cell.brcLeft) &&
+                                        isExplicitlyNoBorder(cell.brcRight)
+                                    val defaultB = if (hasExplicitNone) null else 0xFFCBD5E1.toInt()
+
                                     cells.add(
                                         DocTableCell(
                                             blocks = cellBlocks.ifEmpty {
                                                 listOf(WordBlock.Paragraph(spans = listOf(RichTextSpan("")), spacingAfterDp = 0f))
                                             },
-                                            borderColorArgb = 0xFFCBD5E1.toInt()
+                                            borderColorArgb = topB ?: botB ?: leftB ?: rightB ?: defaultB,
+                                            borderTopArgb = topB ?: defaultB,
+                                            borderBottomArgb = botB ?: defaultB,
+                                            borderLeftArgb = leftB ?: defaultB,
+                                            borderRightArgb = rightB ?: defaultB
                                         )
                                     )
+                                }
+                                if (rowWidthsPt.size > maxCellWidthsPt.size) {
+                                    maxCellWidthsPt = rowWidthsPt
                                 }
                                 if (cells.isNotEmpty()) rows.add(DocTableRow(cells))
                             }
                             if (rows.isNotEmpty()) {
-                                blocks.add(WordBlock.Table(rows = rows))
+                                blocks.add(WordBlock.Table(rows = rows, columnWidthsPt = maxCellWidthsPt))
                             }
                             idx += table.numParagraphs().coerceAtLeast(1)
                             continue
                         }
                     }
 
+                    val align = mapDocJustification(paragraph.justification)
                     val spans = extractDocSpans(paragraph)
                     val combined = spans.joinToString("") { it.text }.trim()
                     if (combined.isNotEmpty()) {
-                        val align = mapDocJustification(paragraph.justification)
                         val styleName = runCatching {
                             styleSheet.getStyleDescription(paragraph.styleIndex.toInt())?.name
                         }.getOrNull().orEmpty()
@@ -107,8 +146,19 @@ object LegacyOfficeParsers {
                             else -> null
                         }
 
+                        val beforeDp = (paragraph.spacingBefore / 20f).coerceIn(0f, 32f)
+                        val afterDp = (paragraph.spacingAfter / 20f).takeIf { it > 0f }?.coerceIn(2f, 32f) ?: 6f
+
                         if (headingLevel != null) {
-                            blocks.add(WordBlock.Heading(level = headingLevel, spans = spans, align = align))
+                            blocks.add(
+                                WordBlock.Heading(
+                                    level = headingLevel,
+                                    spans = spans,
+                                    align = align,
+                                    spacingBeforeDp = beforeDp.coerceAtLeast(6f),
+                                    spacingAfterDp = afterDp
+                                )
+                            )
                         } else {
                             val marker = if (paragraph.isInList) "•" else null
                             blocks.add(
@@ -116,19 +166,35 @@ object LegacyOfficeParsers {
                                     spans = spans,
                                     listMarker = marker,
                                     indentLevel = paragraph.ilvl.coerceIn(0, 5),
-                                    align = align
+                                    align = align,
+                                    spacingBeforeDp = beforeDp,
+                                    spacingAfterDp = afterDp
                                 )
                             )
                         }
                     }
+                    extractInlineDocPictures(
+                        paragraph = paragraph,
+                        picturesTable = picturesTable,
+                        align = align,
+                        emittedPicOffsets = emittedPicOffsets,
+                        outBlocks = blocks
+                    )
                     idx++
                 }
 
-                // Append embedded pictures if present
-                runCatching { document.picturesTable?.allPictures }.getOrNull()?.forEach { pic ->
-                    val picBytes = runCatching { pic.content }.getOrNull()
-                    if (picBytes != null && picBytes.isNotEmpty()) {
-                        blocks.add(WordBlock.ImageBlock(bytes = picBytes))
+                // Append any remaining pictures not already emitted inline
+                runCatching { picturesTable?.allPictures }.getOrNull()?.forEach { pic ->
+                    val offset = runCatching { pic.startOffset }.getOrNull()
+                    if (offset == null || offset !in emittedPicOffsets) {
+                        val picBytes = runCatching { pic.content }.getOrNull()
+                        if (picBytes != null && picBytes.isNotEmpty()) {
+                            val wPt = (pic.dxaGoal / 20f * (pic.horizontalScalingFactor.takeIf { it > 0 } ?: 1000) / 1000f)
+                                .takeIf { it > 2f }
+                            val hPt = (pic.dyaGoal / 20f * (pic.verticalScalingFactor.takeIf { it > 0 } ?: 1000) / 1000f)
+                                .takeIf { it > 2f }
+                            blocks.add(WordBlock.ImageBlock(bytes = picBytes, widthPt = wPt, heightPt = hPt))
+                        }
                     }
                 }
 
@@ -148,6 +214,52 @@ object LegacyOfficeParsers {
             }
             throw CorruptedDocumentException("Unable to read .doc file: ${e.message}", e)
         }
+    }
+
+    private fun extractInlineDocPictures(
+        paragraph: org.apache.poi.hwpf.usermodel.Paragraph,
+        picturesTable: PicturesTable?,
+        align: DocTextAlign,
+        emittedPicOffsets: MutableSet<Int>,
+        outBlocks: MutableList<WordBlock>
+    ) {
+        if (picturesTable == null) return
+        val runCount = runCatching { paragraph.numCharacterRuns() }.getOrElse { return }
+        for (rIdx in 0 until runCount) {
+            val run = paragraph.getCharacterRun(rIdx)
+            if (runCatching { picturesTable.hasPicture(run) }.getOrDefault(false)) {
+                val pic = runCatching { picturesTable.extractPicture(run, true) }.getOrNull() ?: continue
+                val picBytes = runCatching { pic.content }.getOrNull() ?: continue
+                if (picBytes.isNotEmpty()) {
+                    emittedPicOffsets.add(run.picOffset)
+                    runCatching { pic.startOffset }.getOrNull()?.let(emittedPicOffsets::add)
+                    val wPt = (pic.dxaGoal / 20f * (pic.horizontalScalingFactor.takeIf { it > 0 } ?: 1000) / 1000f)
+                        .takeIf { it > 2f }
+                    val hPt = (pic.dyaGoal / 20f * (pic.verticalScalingFactor.takeIf { it > 0 } ?: 1000) / 1000f)
+                        .takeIf { it > 2f }
+                    outBlocks.add(
+                        WordBlock.ImageBlock(
+                            bytes = picBytes,
+                            widthPt = wPt,
+                            heightPt = hPt,
+                            align = align
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun mapHwpfBorder(brc: BorderCode?): Int? {
+        if (brc == null || brc.isEmpty) return null
+        val type = brc.borderType
+        if (type == 0 || type == 255) return null
+        return 0xFFCBD5E1.toInt()
+    }
+
+    private fun isExplicitlyNoBorder(brc: BorderCode?): Boolean {
+        if (brc == null) return false
+        return brc.isEmpty || brc.borderType == 0
     }
 
     private fun extractDocSpans(paragraph: org.apache.poi.hwpf.usermodel.Paragraph): List<RichTextSpan> {
@@ -390,7 +502,15 @@ object LegacyOfficeParsers {
                 }
 
                 val docBytes = root.createDocumentInputStream("PowerPoint Document").use { it.readBytes() }
-                val slides = parseBinaryPptRecords(docBytes)
+                val pictures = if (root.hasEntry("Pictures")) {
+                    runCatching {
+                        root.createDocumentInputStream("Pictures").use { parsePptPicturesStream(it.readBytes()) }
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+
+                val slides = parseBinaryPptRecords(docBytes, pictures)
                 if (slides.isEmpty()) {
                     throw CorruptedDocumentException("No readable slides found in .ppt presentation.")
                 }
@@ -407,17 +527,52 @@ object LegacyOfficeParsers {
         }
     }
 
-    private fun parseBinaryPptRecords(data: ByteArray): List<SlideData> {
+    private fun parsePptPicturesStream(data: ByteArray): List<ByteArray> {
+        val pictures = mutableListOf<ByteArray>()
+        val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        var pos = 0
+        while (pos + 8 <= data.size) {
+            buf.position(pos)
+            val verInst = buf.short.toInt() and 0xFFFF
+            val recType = buf.short.toInt() and 0xFFFF
+            val recLen = buf.int
+            val payloadStart = pos + 8
+            if (recLen < 0 || payloadStart + recLen > data.size) break
+            val payloadEnd = payloadStart + recLen
+
+            val imgBytes: ByteArray? = when (recType) {
+                0xF01D, 0xF01E, 0xF01F, 0xF029 -> {
+                    // JPEG / PNG / DIB / TIFF blip: 1 or 2 16-byte UIDs + 1 byte tag (0xFF)
+                    val instance = (verInst ushr 4) and 0x0FFF
+                    val headerSkip = if ((instance and 0x001) != 0) 33 else 17
+                    val start = payloadStart + headerSkip
+                    if (start < payloadEnd) data.copyOfRange(start, payloadEnd) else null
+                }
+                else -> null
+            }
+            if (imgBytes != null) {
+                pictures.add(imgBytes)
+            }
+            pos = payloadEnd
+        }
+        return pictures
+    }
+
+    private fun parseBinaryPptRecords(data: ByteArray, pictures: List<ByteArray>): List<SlideData> {
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val slideTextGroups = mutableListOf<Pair<String?, MutableList<String>>>()
 
         val rtDocument = 0x03E8
+        val rtDocumentAtom = 0x03E9
         val rtSlide = 0x03EE
         val rtSlideListWithText = 0x0FF0
         val rtSlidePersistAtom = 0x03F3
         val rtTextHeaderAtom = 0x0F9F
         val rtTextCharsAtom = 0x0FA0
         val rtTextBytesAtom = 0x0FA8
+
+        var slideMasterW = 5760f // 10 inches in 1/576 in
+        var slideMasterH = 4320f // 7.5 inches in 1/576 in
 
         var currentTitle: String? = null
         var currentBody = mutableListOf<String>()
@@ -433,7 +588,9 @@ object LegacyOfficeParsers {
             currentBody = mutableListOf()
         }
 
-        fun walkRecords(startOffset: Int, endOffset: Int) {
+        val escherSlides = mutableListOf<SlideData>()
+
+        fun walkDocument(startOffset: Int, endOffset: Int) {
             var pos = startOffset
             while (pos + 8 <= endOffset) {
                 buf.position(pos)
@@ -447,11 +604,21 @@ object LegacyOfficeParsers {
                 val payloadEnd = payloadStart + recLen
 
                 when (recType) {
-                    rtDocument -> walkRecords(payloadStart, payloadEnd)
+                    rtDocument -> walkDocument(payloadStart, payloadEnd)
+                    rtDocumentAtom -> {
+                        if (recLen >= 8) {
+                            val w = buf.getInt(payloadStart)
+                            val h = buf.getInt(payloadStart + 4)
+                            if (w in 1000..30000 && h in 1000..30000) {
+                                slideMasterW = w.toFloat()
+                                slideMasterH = h.toFloat()
+                            }
+                        }
+                    }
                     rtSlideListWithText -> {
                         if (instance == 0) {
                             insideSlideList = true
-                            walkRecords(payloadStart, payloadEnd)
+                            walkDocument(payloadStart, payloadEnd)
                             flushSlide()
                             insideSlideList = false
                         }
@@ -493,7 +660,7 @@ object LegacyOfficeParsers {
                     }
                     else -> {
                         if (ver == 0x0F && recType != rtSlide) {
-                            walkRecords(payloadStart, payloadEnd)
+                            walkDocument(payloadStart, payloadEnd)
                         }
                     }
                 }
@@ -501,125 +668,348 @@ object LegacyOfficeParsers {
             }
         }
 
-        walkRecords(0, data.size)
+        walkDocument(0, data.size)
 
-        if (slideTextGroups.isEmpty()) {
-            var slidePos = 0
-            while (slidePos + 8 <= data.size) {
-                buf.position(slidePos)
-                buf.short
-                val recType = buf.short.toInt() and 0xFFFF
-                val recLen = buf.int
-                val payloadStart = slidePos + 8
-                if (recLen < 0 || payloadStart + recLen > data.size) break
-                val payloadEnd = payloadStart + recLen
+        val slideWidthPt = (slideMasterW / 8f).coerceIn(360f, 1600f)
+        val slideHeightPt = (slideMasterH / 8f).coerceIn(270f, 1200f)
 
-                if (recType == rtSlide) {
-                    var sTitle: String? = null
-                    val sBody = mutableListOf<String>()
-                    var sType = 1
-                    fun scanSlide(sStart: Int, sEnd: Int) {
-                        var p = sStart
-                        while (p + 8 <= sEnd) {
-                            buf.position(p)
-                            val vi = buf.short.toInt() and 0xFFFF
-                            val v = vi and 0x000F
-                            val rt = buf.short.toInt() and 0xFFFF
-                            val rl = buf.int
-                            val ps = p + 8
-                            if (rl < 0 || ps + rl > sEnd) break
-                            val pe = ps + rl
-                            when (rt) {
-                                rtTextHeaderAtom -> if (rl >= 4) sType = buf.getInt(ps)
-                                rtTextCharsAtom -> if (rl > 0) {
-                                    val raw = ByteArray(rl)
-                                    buf.position(ps)
-                                    buf.get(raw)
-                                    appendPptText(
-                                        String(raw, StandardCharsets.UTF_16LE),
-                                        sType,
-                                        onTitle = { if (sTitle == null) sTitle = it else sBody.add(it) },
-                                        onBody = { sBody.add(it) }
-                                    )
-                                }
-                                rtTextBytesAtom -> if (rl > 0) {
-                                    val raw = ByteArray(rl)
-                                    buf.position(ps)
-                                    buf.get(raw)
-                                    appendPptText(
-                                        String(raw, StandardCharsets.ISO_8859_1),
-                                        sType,
-                                        onTitle = { if (sTitle == null) sTitle = it else sBody.add(it) },
-                                        onBody = { sBody.add(it) }
-                                    )
-                                }
-                                else -> if (v == 0x0F) scanSlide(ps, pe)
-                            }
-                            p = pe
-                        }
-                    }
-                    scanSlide(payloadStart, payloadEnd)
-                    if (sTitle != null || sBody.isNotEmpty()) {
-                        slideTextGroups.add(sTitle to sBody)
+        // Scan top-level Slide (0x03EE) records for full Escher drawing shapes, positions, colors, and pictures
+        var topPos = 0
+        while (topPos + 8 <= data.size) {
+            buf.position(topPos)
+            buf.short
+            val recType = buf.short.toInt() and 0xFFFF
+            val recLen = buf.int
+            val payloadStart = topPos + 8
+            if (recLen < 0 || payloadStart + recLen > data.size) break
+            val payloadEnd = payloadStart + recLen
+
+            if (recType == rtSlide) {
+                val parsedSlide = parseEscherSlideRecord(
+                    buf = buf,
+                    startOffset = payloadStart,
+                    endOffset = payloadEnd,
+                    slideNumber = escherSlides.size + 1,
+                    slideMasterW = slideMasterW,
+                    slideMasterH = slideMasterH,
+                    slideWidthPt = slideWidthPt,
+                    slideHeightPt = slideHeightPt,
+                    pictures = pictures
+                )
+                if (parsedSlide != null) {
+                    escherSlides.add(parsedSlide)
+                }
+            }
+            topPos = payloadEnd
+        }
+
+        if (escherSlides.isNotEmpty()) {
+            return escherSlides.mapIndexed { idx, slide ->
+                if (slide.elements.any { it is SlideElement.TextShape && it.paragraphs.isNotEmpty() }) {
+                    slide
+                } else {
+                    val fallbackGroup = slideTextGroups.getOrNull(idx)
+                    if (fallbackGroup == null) slide
+                    else {
+                        val mergedElements = slide.elements.toMutableList()
+                        mergedElements.addAll(buildFallbackTextElements(fallbackGroup.first, fallbackGroup.second))
+                        slide.copy(elements = mergedElements)
                     }
                 }
-                slidePos = payloadEnd
             }
         }
 
         return slideTextGroups.mapIndexed { idx, (title, lines) ->
-            val elements = mutableListOf<SlideElement>()
-            if (!title.isNullOrBlank()) {
-                elements.add(
-                    SlideElement.TextShape(
-                        xRatio = 0.06f,
-                        yRatio = 0.07f,
-                        wRatio = 0.88f,
-                        hRatio = 0.16f,
-                        paragraphs = listOf(
-                            SlideParagraph(
-                                spans = listOf(
-                                    RichTextSpan(
-                                        text = title,
-                                        bold = true,
-                                        fontSizeSp = 24f,
-                                        textColorArgb = 0xFF111827.toInt()
-                                    )
-                                ),
-                                align = DocTextAlign.START,
-                                isBullet = false
-                            )
+            SlideData(
+                slideNumber = idx + 1,
+                widthPt = slideWidthPt,
+                heightPt = slideHeightPt,
+                elements = buildFallbackTextElements(title, lines)
+            )
+        }
+    }
+
+    private fun buildFallbackTextElements(title: String?, lines: List<String>): List<SlideElement> {
+        val elements = mutableListOf<SlideElement>()
+        if (!title.isNullOrBlank()) {
+            elements.add(
+                SlideElement.TextShape(
+                    xRatio = 0.06f,
+                    yRatio = 0.07f,
+                    wRatio = 0.88f,
+                    hRatio = 0.16f,
+                    paragraphs = listOf(
+                        SlideParagraph(
+                            spans = listOf(
+                                RichTextSpan(
+                                    text = title,
+                                    bold = true,
+                                    fontSizeSp = 24f,
+                                    textColorArgb = 0xFF111827.toInt()
+                                )
+                            ),
+                            align = DocTextAlign.START,
+                            isBullet = false
                         )
                     )
                 )
+            )
+        }
+        if (lines.isNotEmpty()) {
+            elements.add(
+                SlideElement.TextShape(
+                    xRatio = 0.06f,
+                    yRatio = if (title.isNullOrBlank()) 0.08f else 0.26f,
+                    wRatio = 0.88f,
+                    hRatio = 0.66f,
+                    paragraphs = lines.map { line ->
+                        SlideParagraph(
+                            spans = listOf(
+                                RichTextSpan(
+                                    text = line,
+                                    fontSizeSp = 15f,
+                                    textColorArgb = 0xFF1F2937.toInt()
+                                )
+                            ),
+                            isBullet = true
+                        )
+                    }
+                )
+            )
+        }
+        return elements
+    }
+
+    private fun parseEscherSlideRecord(
+        buf: ByteBuffer,
+        startOffset: Int,
+        endOffset: Int,
+        slideNumber: Int,
+        slideMasterW: Float,
+        slideMasterH: Float,
+        slideWidthPt: Float,
+        slideHeightPt: Float,
+        pictures: List<ByteArray>
+    ): SlideData? {
+        var slideBgColor: Int? = null
+        val elements = mutableListOf<SlideElement>()
+
+        fun parseSpContainer(cStart: Int, cEnd: Int) {
+            var shapeType = 0
+            var isBackgroundShape = false
+            var fillColor: Int? = null
+            var hasFill = true
+            var lineColor: Int? = null
+            var hasLine = false
+            var pibIndex: Int? = null
+            var bounds: FloatArray? = null
+            val paragraphs = mutableListOf<SlideParagraph>()
+
+            var p = cStart
+            while (p + 8 <= cEnd) {
+                buf.position(p)
+                val vi = buf.short.toInt() and 0xFFFF
+                val v = vi and 0x000F
+                val inst = (vi ushr 4) and 0x0FFF
+                val rt = buf.short.toInt() and 0xFFFF
+                val rl = buf.int
+                val ps = p + 8
+                if (rl < 0 || ps + rl > cEnd) break
+                val pe = ps + rl
+
+                when (rt) {
+                    0xF00A -> { // EscherSp
+                        shapeType = inst
+                        if (rl >= 8) {
+                            val flags = buf.getInt(ps + 4)
+                            isBackgroundShape = (flags and 0x0400) != 0
+                        }
+                    }
+                    0xF00B -> { // EscherOpt
+                        val propCount = inst
+                        var opPos = ps
+                        repeat(propCount) {
+                            if (opPos + 6 > pe) break
+                            val rawPropId = buf.getShort(opPos).toInt() and 0xFFFF
+                            val propId = rawPropId and 0x3FFF
+                            val opVal = buf.getInt(opPos + 2)
+                            when (propId) {
+                                0x0104 -> pibIndex = opVal
+                                0x0181 -> fillColor = parsePptColorRef(opVal)
+                                0x01BF -> if ((opVal and 0x0010_0000) != 0) hasFill = (opVal and 0x0010) != 0
+                                0x01C0 -> lineColor = parsePptColorRef(opVal)
+                                0x01FF -> if ((opVal and 0x0008_0000) != 0) hasLine = (opVal and 0x0008) != 0
+                            }
+                            opPos += 6
+                        }
+                    }
+                    0xF010 -> { // EscherClientAnchor
+                        if (rl == 8) {
+                            val top = buf.getShort(ps).toFloat()
+                            val left = buf.getShort(ps + 2).toFloat()
+                            val right = buf.getShort(ps + 4).toFloat()
+                            val bottom = buf.getShort(ps + 6).toFloat()
+                            if (right > left && bottom > top) {
+                                bounds = floatArrayOf(
+                                    (left / slideMasterW).coerceIn(0f, 0.98f),
+                                    (top / slideMasterH).coerceIn(0f, 0.98f),
+                                    ((right - left) / slideMasterW).coerceIn(0.01f, 1f),
+                                    ((bottom - top) / slideMasterH).coerceIn(0.01f, 1f)
+                                )
+                            }
+                        } else if (rl >= 16) {
+                            val top = buf.getInt(ps).toFloat()
+                            val left = buf.getInt(ps + 4).toFloat()
+                            val right = buf.getInt(ps + 8).toFloat()
+                            val bottom = buf.getInt(ps + 12).toFloat()
+                            if (right > left && bottom > top) {
+                                bounds = floatArrayOf(
+                                    (left / slideMasterW).coerceIn(0f, 0.98f),
+                                    (top / slideMasterH).coerceIn(0f, 0.98f),
+                                    ((right - left) / slideMasterW).coerceIn(0.01f, 1f),
+                                    ((bottom - top) / slideMasterH).coerceIn(0.01f, 1f)
+                                )
+                            }
+                        }
+                    }
+                    0xF00D -> { // EscherClientTextbox
+                        var tPos = ps
+                        var txtType = 1
+                        while (tPos + 8 <= pe) {
+                            buf.position(tPos)
+                            buf.short
+                            val tRt = buf.short.toInt() and 0xFFFF
+                            val tRl = buf.int
+                            val tPs = tPos + 8
+                            if (tRl < 0 || tPs + tRl > pe) break
+                            val tPe = tPs + tRl
+                            when (tRt) {
+                                0x0F9F -> if (tRl >= 4) txtType = buf.getInt(tPs)
+                                0x0FA0 -> if (tRl > 0) {
+                                    val raw = ByteArray(tRl)
+                                    buf.position(tPs)
+                                    buf.get(raw)
+                                    val str = String(raw, StandardCharsets.UTF_16LE)
+                                    str.replace('\r', '\n').replace('\u000B', '\n').split('\n')
+                                        .map { it.trim() }.filter { it.isNotEmpty() }
+                                        .forEach { line ->
+                                            val isTitle = txtType == 0 || txtType == 6
+                                            paragraphs.add(
+                                                SlideParagraph(
+                                                    spans = listOf(
+                                                        RichTextSpan(
+                                                            text = line,
+                                                            bold = isTitle,
+                                                            fontSizeSp = if (isTitle) 24f else 15f
+                                                        )
+                                                    ),
+                                                    isBullet = !isTitle
+                                                )
+                                            )
+                                        }
+                                }
+                                0x0FA8 -> if (tRl > 0) {
+                                    val raw = ByteArray(tRl)
+                                    buf.position(tPs)
+                                    buf.get(raw)
+                                    val str = String(raw, StandardCharsets.ISO_8859_1)
+                                    str.replace('\r', '\n').replace('\u000B', '\n').split('\n')
+                                        .map { it.trim() }.filter { it.isNotEmpty() }
+                                        .forEach { line ->
+                                            val isTitle = txtType == 0 || txtType == 6
+                                            paragraphs.add(
+                                                SlideParagraph(
+                                                    spans = listOf(
+                                                        RichTextSpan(
+                                                            text = line,
+                                                            bold = isTitle,
+                                                            fontSizeSp = if (isTitle) 24f else 15f
+                                                        )
+                                                    ),
+                                                    isBullet = !isTitle
+                                                )
+                                            )
+                                        }
+                                }
+                            }
+                            tPos = tPe
+                        }
+                    }
+                    else -> if (v == 0x0F) parseSpContainer(ps, pe)
+                }
+                p = pe
             }
-            if (lines.isNotEmpty()) {
+
+            if (isBackgroundShape) {
+                if (hasFill && fillColor != null) slideBgColor = fillColor
+                return
+            }
+
+            if (pibIndex != null && pibIndex in 1..pictures.size) {
+                elements.add(
+                    SlideElement.ImageElement(
+                        xRatio = bounds?.getOrNull(0),
+                        yRatio = bounds?.getOrNull(1),
+                        wRatio = bounds?.getOrNull(2),
+                        hRatio = bounds?.getOrNull(3),
+                        bytes = pictures[pibIndex - 1]
+                    )
+                )
+            } else if (paragraphs.isNotEmpty() || (hasFill && fillColor != null) || (hasLine && lineColor != null)) {
                 elements.add(
                     SlideElement.TextShape(
-                        xRatio = 0.06f,
-                        yRatio = if (title.isNullOrBlank()) 0.08f else 0.26f,
-                        wRatio = 0.88f,
-                        hRatio = 0.66f,
-                        paragraphs = lines.map { line ->
-                            SlideParagraph(
-                                spans = listOf(
-                                    RichTextSpan(
-                                        text = line,
-                                        fontSizeSp = 15f,
-                                        textColorArgb = 0xFF1F2937.toInt()
-                                    )
-                                ),
-                                isBullet = true
-                            )
-                        }
+                        xRatio = bounds?.getOrNull(0),
+                        yRatio = bounds?.getOrNull(1),
+                        wRatio = bounds?.getOrNull(2),
+                        hRatio = bounds?.getOrNull(3),
+                        backgroundColorArgb = if (hasFill) fillColor else null,
+                        borderColorArgb = if (hasLine) lineColor else null,
+                        isOval = shapeType == 3,
+                        paragraphs = paragraphs
                     )
                 )
             }
-            SlideData(
-                slideNumber = idx + 1,
-                elements = elements
-            )
         }
+
+        fun scan(sStart: Int, sEnd: Int) {
+            var p = sStart
+            while (p + 8 <= sEnd) {
+                buf.position(p)
+                val vi = buf.short.toInt() and 0xFFFF
+                val v = vi and 0x000F
+                val rt = buf.short.toInt() and 0xFFFF
+                val rl = buf.int
+                val ps = p + 8
+                if (rl < 0 || ps + rl > sEnd) break
+                val pe = ps + rl
+                when (rt) {
+                    0xF004 -> parseSpContainer(ps, pe)
+                    else -> if (v == 0x0F) scan(ps, pe)
+                }
+                p = pe
+            }
+        }
+
+        scan(startOffset, endOffset)
+        if (elements.isEmpty() && slideBgColor == null) return null
+
+        return SlideData(
+            slideNumber = slideNumber,
+            widthPt = slideWidthPt,
+            heightPt = slideHeightPt,
+            backgroundColorArgb = slideBgColor,
+            elements = elements
+        )
+    }
+
+    private fun parsePptColorRef(colorRef: Int): Int? {
+        val flag = (colorRef ushr 24) and 0xFF
+        // Flag 0x08 means scheme color index (skip guessing scheme palette if unknown)
+        if (flag == 0x08 || flag == 0xFE) return null
+        val r = colorRef and 0xFF
+        val g = (colorRef ushr 8) and 0xFF
+        val b = (colorRef ushr 16) and 0xFF
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     private inline fun appendPptText(

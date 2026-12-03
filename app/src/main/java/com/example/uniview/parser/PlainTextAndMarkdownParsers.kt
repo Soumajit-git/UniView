@@ -383,6 +383,10 @@ private class RtfParser(private val raw: String) {
     private var pendingTableRows = mutableListOf<DocTableRow>()
     private var currentCellBlocks = mutableListOf<WordBlock>()
 
+    private companion object {
+        val RTF_CTRL_REGEX = Regex("([a-zA-Z]+)(-?\\d+)? ?")
+    }
+
     fun parse(): RenderedDocument.Word {
         var i = 0
         val len = raw.length
@@ -455,7 +459,7 @@ private class RtfParser(private val raw: String) {
                             i += 2
                         }
                         else -> {
-                            val ctrlMatch = Regex("^([a-zA-Z]+)(-?\\d+)? ?").find(raw.substring(i + 1))
+                            val ctrlMatch = RTF_CTRL_REGEX.matchAt(raw, i + 1)
                             if (ctrlMatch != null) {
                                 val word = ctrlMatch.groupValues[1]
                                 val param = ctrlMatch.groupValues[2].toIntOrNull()
