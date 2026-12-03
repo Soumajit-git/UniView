@@ -1,13 +1,20 @@
 package com.example.uniview
 
 import com.example.uniview.model.CorruptedDocumentException
+import com.example.uniview.model.DocFontFamily
 import com.example.uniview.model.DocTextAlign
 import com.example.uniview.model.PasswordProtectedDocumentException
+import com.example.uniview.model.SlideAnimationEffect
 import com.example.uniview.model.SlideElement
+import com.example.uniview.model.SlideTransitionType
+import com.example.uniview.model.SlideVerticalAlign
 import com.example.uniview.model.WordBlock
 import com.example.uniview.parser.OoxmlParsers
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -549,6 +556,689 @@ class OoxmlParsersTest {
         val table = slide.elements.filterIsInstance<SlideElement.TableElement>().first()
         assertEquals(2, table.columnWidthsPt.size)
         assertTrue(table.columnWidthsPt[1] > table.columnWidthsPt[0])
+    }
+
+    @Test
+    fun parsesPptxBackgroundFillsThemeFontsTransformsCustomGeomTransitionsAndTimings() {
+        val presentationXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:sldSz cx="9144000" cy="5143500"/>
+              <p:sldIdLst>
+                <p:sldId id="256" r:id="rId1"/>
+                <p:sldId id="257" r:id="rId2"/>
+              </p:sldIdLst>
+            </p:presentation>
+        """.trimIndent()
+
+        val presRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Target="slides/slide1.xml"/>
+              <Relationship Id="rId2" Target="slides/slide2.xml"/>
+            </Relationships>
+        """.trimIndent()
+
+        val themeXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:themeElements>
+                <a:clrScheme name="Studio">
+                  <a:dk1><a:srgbClr val="0F172A"/></a:dk1>
+                  <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+                  <a:accent1><a:srgbClr val="2563EB"/></a:accent1>
+                  <a:accent2><a:srgbClr val="10B981"/></a:accent2>
+                </a:clrScheme>
+                <a:fontScheme name="StudioFonts">
+                  <a:majorFont><a:latin typeface="Georgia"/></a:majorFont>
+                  <a:minorFont><a:latin typeface="Consolas"/></a:minorFont>
+                </a:fontScheme>
+              </a:themeElements>
+            </a:theme>
+        """.trimIndent()
+
+        val masterXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                         xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:cSld>
+                <p:bg>
+                  <p:bgPr>
+                    <a:blipFill><a:blip r:embed="rBgMaster"/></a:blipFill>
+                  </p:bgPr>
+                </p:bg>
+                <p:spTree/>
+              </p:cSld>
+              <p:clrMap bg1="lt1" tx1="dk1" accent1="accent1" accent2="accent2"/>
+            </p:sldMaster>
+        """.trimIndent()
+
+        val masterRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rBgMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/master_bg.png"/>
+            </Relationships>
+        """.trimIndent()
+
+        val layoutXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+              <p:cSld><p:spTree/></p:cSld>
+            </p:sldLayout>
+        """.trimIndent()
+
+        val layoutRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rM" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+            </Relationships>
+        """.trimIndent()
+
+        val slide1Rels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rL" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+            </Relationships>
+        """.trimIndent()
+
+        val slide1Xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld>
+                <p:spTree>
+                  <p:sp>
+                    <p:nvSpPr><p:cNvPr id="10" name="Hero"/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm rot="900000" flipH="1" flipV="0">
+                        <a:off x="914400" y="514350"/><a:ext cx="3657600" cy="1543050"/>
+                      </a:xfrm>
+                      <a:custGeom>
+                        <a:pathLst>
+                          <a:path w="100" h="100">
+                            <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+                            <a:lnTo><a:pt x="100" y="50"/></a:lnTo>
+                            <a:lnTo><a:pt x="0" y="100"/></a:lnTo>
+                            <a:close/>
+                          </a:path>
+                        </a:pathLst>
+                      </a:custGeom>
+                      <a:gradFill>
+                        <a:gsLst>
+                          <a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>
+                          <a:gs pos="100000"><a:schemeClr val="accent2"/></a:gs>
+                        </a:gsLst>
+                        <a:lin ang="2700000"/>
+                      </a:gradFill>
+                    </p:spPr>
+                    <p:txBody>
+                      <a:p><a:r><a:rPr><a:latin typeface="+mj-lt"/></a:rPr><a:t>Major Serif Heading</a:t></a:r></a:p>
+                      <a:p><a:r><a:rPr><a:latin typeface="+mn-lt"/></a:rPr><a:t>Minor Mono Body</a:t></a:r></a:p>
+                    </p:txBody>
+                  </p:sp>
+                  <p:sp>
+                    <p:nvSpPr><p:cNvPr id="11" name="StepTwo"/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm><a:off x="5000000" y="1000000"/><a:ext cx="3000000" cy="1000000"/></a:xfrm>
+                      <a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>
+                    </p:spPr>
+                    <p:txBody><a:p><a:r><a:t>Delayed Reveal</a:t></a:r></a:p></p:txBody>
+                  </p:sp>
+                </p:spTree>
+              </p:cSld>
+              <p:transition spd="slow"><p:fade/></p:transition>
+              <p:timing>
+                <p:tnLst>
+                  <p:par>
+                    <p:cTn id="1" nodeType="tmRoot">
+                      <p:childTnLst>
+                        <p:seq>
+                          <p:cTn id="2" nodeType="mainSeq">
+                            <p:childTnLst>
+                              <p:par>
+                                <p:cTn id="3" presetID="2">
+                                  <p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="10"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst>
+                                </p:cTn>
+                              </p:par>
+                              <p:par>
+                                <p:cTn id="4" presetID="23">
+                                  <p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="11"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst>
+                                </p:cTn>
+                              </p:par>
+                            </p:childTnLst>
+                          </p:cTn>
+                        </p:seq>
+                      </p:childTnLst>
+                    </p:cTn>
+                  </p:par>
+                </p:tnLst>
+              </p:timing>
+            </p:sld>
+        """.trimIndent()
+
+        val slide2Xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld>
+                <p:bg>
+                  <p:bgPr>
+                    <a:gradFill>
+                      <a:gsLst>
+                        <a:gs pos="0"><a:srgbClr val="111827"/></a:gs>
+                        <a:gs pos="100000"><a:srgbClr val="1E3A8A"/></a:gs>
+                      </a:gsLst>
+                      <a:lin ang="5400000"/>
+                    </a:gradFill>
+                  </p:bgPr>
+                </p:bg>
+                <p:spTree/>
+              </p:cSld>
+              <p:transition spd="fast"><p:zoom/></p:transition>
+            </p:sld>
+        """.trimIndent()
+
+        val masterBgBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val zipBytes = createZipBytes(
+            "ppt/presentation.xml" to presentationXml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/_rels/presentation.xml.rels" to presRels.toByteArray(StandardCharsets.UTF_8),
+            "ppt/theme/theme1.xml" to themeXml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slideMasters/slideMaster1.xml" to masterXml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels" to masterRels.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slideLayouts/slideLayout1.xml" to layoutXml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels" to layoutRels.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slides/slide1.xml" to slide1Xml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slides/_rels/slide1.xml.rels" to slide1Rels.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slides/slide2.xml" to slide2Xml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/media/master_bg.png" to masterBgBytes
+        )
+
+        val result = OoxmlParsers.parsePptx(ByteArrayInputStream(zipBytes))
+        assertEquals(2, result.slides.size)
+
+        val s1 = result.slides[0]
+        assertArrayEquals(masterBgBytes, s1.backgroundFill?.imageBytes)
+        assertEquals(SlideTransitionType.FADE, s1.transitionType)
+        assertEquals(800, s1.transitionDurationMs)
+
+        val hero = s1.elements.filterIsInstance<SlideElement.TextShape>().first { it.spId == "10" }
+        assertEquals(15f, hero.rotationDeg, 0.01f)
+        assertTrue(hero.flipH)
+        assertFalse(hero.flipV)
+        assertEquals(2, hero.fillStyle?.gradientStops?.size)
+        assertEquals(45f, hero.fillStyle?.gradientAngleDeg ?: 0f, 0.1f)
+        val svgPath = requireNotNull(hero.customSvgPathData)
+        assertTrue(svgPath.contains("M ") && svgPath.contains("Z"))
+        assertEquals(DocFontFamily.SERIF, hero.paragraphs[0].spans.first().fontFamily)
+        assertEquals(DocFontFamily.MONOSPACE, hero.paragraphs[1].spans.first().fontFamily)
+        assertEquals(1, hero.animationStep)
+        assertEquals(SlideAnimationEffect.FLY_IN, hero.animationEffect)
+
+        val step2 = s1.elements.filterIsInstance<SlideElement.TextShape>().first { it.spId == "11" }
+        assertEquals(2, step2.animationStep)
+        assertEquals(SlideAnimationEffect.ZOOM_IN, step2.animationEffect)
+
+        val s2 = result.slides[1]
+        assertEquals(SlideTransitionType.ZOOM, s2.transitionType)
+        assertEquals(250, s2.transitionDurationMs)
+        assertEquals(2, s2.backgroundFill?.gradientStops?.size)
+        assertEquals(90f, s2.backgroundFill?.gradientAngleDeg ?: 0f, 0.1f)
+    }
+
+    @Test
+    fun parsesDocxBackgroundHeadersFootersFootnotesHyperlinksFormattingAndTableRowSpan() {
+        val themeXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <a:themeElements>
+                <a:clrScheme name="DocTheme">
+                  <a:accent1><a:srgbClr val="2563EB"/></a:accent1>
+                  <a:hlink><a:srgbClr val="0369A1"/></a:hlink>
+                </a:clrScheme>
+              </a:themeElements>
+            </a:theme>
+        """.trimIndent()
+
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="table" w:styleId="GridAccent">
+                <w:tblStylePr w:type="firstRow">
+                  <w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr>
+                  <w:tcPr><w:shd w:fill="1E3A8A"/></w:tcPr>
+                </w:tblStylePr>
+                <w:tblStylePr w:type="band1Horz">
+                  <w:tcPr><w:shd w:fill="F1F5F9"/></w:tcPr>
+                </w:tblStylePr>
+              </w:style>
+            </w:styles>
+        """.trimIndent()
+
+        val relsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+              <Relationship Id="rFtr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+              <Relationship Id="rBg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/watermark.png"/>
+              <Relationship Id="rInline" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/inline.png"/>
+              <Relationship Id="rLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+            </Relationships>
+        """.trimIndent()
+
+        val headerXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                   xmlns:v="urn:schemas-microsoft-com:vml">
+              <w:p><w:r><w:t>ACME Annual Report</w:t></w:r></w:p>
+              <w:p><w:r><w:pict><v:shape><v:textpath string="CONFIDENTIAL"/></v:shape></w:pict></w:r></w:p>
+            </w:hdr>
+        """.trimIndent()
+
+        val footerXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:p><w:r><w:t>Page 1 Footer</w:t></w:r></w:p>
+            </w:ftr>
+        """.trimIndent()
+
+        val footnotesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote>
+              <w:footnote w:id="1"><w:p><w:r><w:t>Audited Q4 figures.</w:t></w:r></w:p></w:footnote>
+            </w:footnotes>
+        """.trimIndent()
+
+        val documentXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                        xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+              <w:background w:color="FFFFFF" w:themeColor="accent1" w:themeTint="20"/>
+              <w:body>
+                <w:p>
+                  <w:r>
+                    <w:drawing>
+                      <wp:anchor behindDoc="1">
+                        <wp:extent cx="5715000" cy="7620000"/>
+                        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rBg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+                      </wp:anchor>
+                    </w:drawing>
+                  </w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr>
+                    <w:spacing w:line="360" w:lineRule="auto"/>
+                    <w:ind w:firstLine="360"/>
+                  </w:pPr>
+                  <w:r><w:t>H</w:t></w:r>
+                  <w:r><w:rPr><w:vertAlign w:val="subscript"/></w:rPr><w:t>2</w:t></w:r>
+                  <w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>O</w:t></w:r>
+                  <w:r><w:footnoteReference w:id="1"/></w:r>
+                  <w:hyperlink r:id="rLink"><w:r><w:t>Docs</w:t></w:r></w:hyperlink>
+                </w:p>
+                <w:p>
+                  <w:r>
+                    <w:drawing>
+                      <wp:inline>
+                        <wp:extent cx="1270000" cy="635000"/>
+                        <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rInline"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+                      </wp:inline>
+                    </w:drawing>
+                  </w:r>
+                </w:p>
+                <w:tbl>
+                  <w:tblPr>
+                    <w:tblStyle w:val="GridAccent"/>
+                    <w:tblLook w:firstRow="1" w:noHBand="0"/>
+                  </w:tblPr>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>Header A</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>Header B</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                  <w:tr>
+                    <w:tc><w:tcPr><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:r><w:t>Span2</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>R1C2</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                  <w:tr>
+                    <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+                    <w:tc><w:p><w:r><w:t>R2C2</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                </w:tbl>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+
+        val bgBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 9, 8, 7)
+        val inlineBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 1, 1)
+        val zipBytes = createZipBytes(
+            "word/theme/theme1.xml" to themeXml.toByteArray(StandardCharsets.UTF_8),
+            "word/styles.xml" to stylesXml.toByteArray(StandardCharsets.UTF_8),
+            "word/_rels/document.xml.rels" to relsXml.toByteArray(StandardCharsets.UTF_8),
+            "word/header1.xml" to headerXml.toByteArray(StandardCharsets.UTF_8),
+            "word/footer1.xml" to footerXml.toByteArray(StandardCharsets.UTF_8),
+            "word/footnotes.xml" to footnotesXml.toByteArray(StandardCharsets.UTF_8),
+            "word/document.xml" to documentXml.toByteArray(StandardCharsets.UTF_8),
+            "word/media/watermark.png" to bgBytes,
+            "word/media/inline.png" to inlineBytes
+        )
+
+        val result = OoxmlParsers.parseDocx(ByteArrayInputStream(zipBytes))
+        assertArrayEquals(bgBytes, result.pageBackgroundFill?.imageBytes)
+        assertNotNull(result.pageBackgroundColorArgb)
+
+        val headerText = result.headerBlocks.filterIsInstance<WordBlock.Paragraph>()
+            .joinToString(" ") { p -> p.spans.joinToString("") { it.text } }
+        assertTrue(headerText.contains("ACME Annual Report"))
+        assertTrue(headerText.contains("CONFIDENTIAL"))
+        assertTrue(result.footerBlocks.isNotEmpty())
+
+        val richPara = result.blocks.filterIsInstance<WordBlock.Paragraph>()
+            .first { p -> p.spans.any { it.text == "H" } }
+        assertEquals(1.5f, richPara.lineSpacingMultiplier, 0.05f)
+        assertEquals(18f, richPara.firstLineIndentDp, 0.5f)
+        assertTrue(richPara.spans.any { it.subscript && it.text == "2" })
+        assertTrue(richPara.spans.any { it.superscript && it.text == "O" })
+        assertTrue(richPara.spans.any { it.superscript && it.text == "[1]" })
+        val linkSpan = richPara.spans.first { it.text == "Docs" }
+        assertTrue(linkSpan.underline)
+        assertEquals(0xFF0369A1.toInt(), linkSpan.textColorArgb)
+
+        // Inline image stays as ImageBlock; behindDoc full-page image was promoted to pageBackgroundFill
+        val imageBlocks = result.blocks.filterIsInstance<WordBlock.ImageBlock>()
+        assertEquals(1, imageBlocks.size)
+        assertArrayEquals(inlineBytes, imageBlocks[0].bytes)
+
+        // Footnote body appended at bottom of document
+        val allDocText = result.blocks.filterIsInstance<WordBlock.Paragraph>()
+            .joinToString(" ") { p -> p.spans.joinToString("") { it.text } }
+        assertTrue(allDocText.contains("Audited Q4 figures."))
+
+        // Table conditional styles & vertical merge rowSpan
+        val tbl = result.blocks.filterIsInstance<WordBlock.Table>().first()
+        assertEquals(0xFF1E3A8A.toInt(), tbl.rows[0].cells[0].backgroundColorArgb)
+        assertEquals(0xFFF1F5F9.toInt(), tbl.rows[1].cells[1].backgroundColorArgb)
+        assertEquals(2, tbl.rows[1].cells[0].rowSpan)
+        assertEquals(SlideVerticalAlign.CENTER, tbl.rows[1].cells[0].verticalAlign)
+        assertTrue(tbl.rows[2].cells[0].verticalMergeContinue)
+    }
+
+    @Test
+    fun parsesXlsxNumberFormatsFreezePanesRowHeightsRotationWrapAndDrawings() {
+        val wbXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <sheets><sheet name="Ledger" sheetId="1" r:id="rId1"/></sheets>
+            </workbook>
+        """.trimIndent()
+        val wbRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <numFmts count="1">
+                <numFmt numFmtId="164" formatCode="${'$'}#,##0.00"/>
+              </numFmts>
+              <fonts count="1"><font><sz val="11"/></font></fonts>
+              <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+              <borders count="1"><border/></borders>
+              <cellXfs count="6">
+                <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+                <xf numFmtId="164" fontId="0" fillId="0" borderId="0" applyAlignment="1">
+                  <alignment vertical="top" wrapText="0" textRotation="45"/>
+                </xf>
+                <xf numFmtId="10" fontId="0" fillId="0" borderId="0"/>
+                <xf numFmtId="14" fontId="0" fillId="0" borderId="0"/>
+                <xf numFmtId="3" fontId="0" fillId="0" borderId="0"/>
+                <xf numFmtId="11" fontId="0" fillId="0" borderId="0"/>
+              </cellXfs>
+            </styleSheet>
+        """.trimIndent()
+        val sheetXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <sheetViews>
+                <sheetView workbookViewId="0">
+                  <pane xSplit="1" ySplit="2" state="frozen"/>
+                </sheetView>
+              </sheetViews>
+              <sheetData>
+                <row r="1" ht="30" customHeight="1">
+                  <c r="A1" s="1"><v>1234.5</v></c>
+                  <c r="B1" s="2"><v>0.256</v></c>
+                  <c r="C1" s="3"><v>45000</v></c>
+                </row>
+                <row r="2">
+                  <c r="A2" s="4"><v>98765</v></c>
+                  <c r="B2" s="5"><v>1250</v></c>
+                  <c r="C2" s="3"><v>61</v></c>
+                </row>
+              </sheetData>
+              <drawing r:id="rDrw1"/>
+            </worksheet>
+        """.trimIndent()
+        val sheetRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rDrw1" Target="../drawings/drawing1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val drawingXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+                      xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <xdr:twoCellAnchor>
+                <xdr:from><xdr:col>1</xdr:col><xdr:row>2</xdr:row></xdr:from>
+                <xdr:to><xdr:col>3</xdr:col><xdr:row>5</xdr:row></xdr:to>
+                <xdr:pic><xdr:blipFill><a:blip r:embed="rImg1"/></xdr:blipFill></xdr:pic>
+              </xdr:twoCellAnchor>
+            </xdr:wsDr>
+        """.trimIndent()
+        val drawingRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rImg1" Target="../media/chart1.png"/>
+            </Relationships>
+        """.trimIndent()
+
+        val chartBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 5, 6, 7)
+        val zipBytes = createZipBytes(
+            "xl/workbook.xml" to wbXml.toByteArray(StandardCharsets.UTF_8),
+            "xl/_rels/workbook.xml.rels" to wbRels.toByteArray(StandardCharsets.UTF_8),
+            "xl/styles.xml" to stylesXml.toByteArray(StandardCharsets.UTF_8),
+            "xl/worksheets/sheet1.xml" to sheetXml.toByteArray(StandardCharsets.UTF_8),
+            "xl/worksheets/_rels/sheet1.xml.rels" to sheetRels.toByteArray(StandardCharsets.UTF_8),
+            "xl/drawings/drawing1.xml" to drawingXml.toByteArray(StandardCharsets.UTF_8),
+            "xl/drawings/_rels/drawing1.xml.rels" to drawingRels.toByteArray(StandardCharsets.UTF_8),
+            "xl/media/chart1.png" to chartBytes
+        )
+
+        val result = OoxmlParsers.parseXlsx(ByteArrayInputStream(zipBytes))
+        val sheet = result.sheets[0]
+        assertEquals(1, sheet.frozenColCount)
+        assertEquals(2, sheet.frozenRowCount)
+        assertEquals(40.5f, sheet.rowHeightsDp[0] ?: 0f, 0.01f)
+
+        val a1 = sheet.rows[0][0]
+        assertEquals("${'$'}1,234.50", a1.value)
+        assertEquals(SlideVerticalAlign.TOP, a1.style.verticalAlign)
+        assertFalse(a1.style.wrapText)
+        assertEquals(-45f, a1.style.rotationDeg, 0.01f)
+
+        assertEquals("25.60%", sheet.rows[0][1].value)
+        assertEquals("03-15-23", sheet.rows[0][2].value)
+        assertEquals("98,765", sheet.rows[1][0].value)
+        assertTrue(sheet.rows[1][1].value.contains("E+"))
+        assertEquals("03-01-00", sheet.rows[1][2].value)
+
+        assertEquals(1, sheet.embeddedImages.size)
+        assertArrayEquals(chartBytes, sheet.embeddedImages[0].bytes)
+        assertEquals(1, sheet.embeddedImages[0].col)
+        assertEquals(2, sheet.embeddedImages[0].row)
+    }
+
+    @Test
+    fun preservesBoundedNegativeAndBleedCoordinatesInPptx() {
+        val presentationXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:sldSz cx="9144000" cy="5143500"/>
+              <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+            </p:presentation>
+        """.trimIndent()
+        val presRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Target="slides/slide1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val slideXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld>
+                <p:spTree>
+                  <p:sp>
+                    <p:nvSpPr><p:cNvPr id="2" name="BleedBanner"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm>
+                        <a:off x="-914400" y="6000000"/>
+                        <a:ext cx="10972800" cy="1000000"/>
+                      </a:xfrm>
+                    </p:spPr>
+                    <p:txBody>
+                      <a:bodyPr/>
+                      <a:p><a:r><a:t>Bleed Ribbon</a:t></a:r></a:p>
+                    </p:txBody>
+                  </p:sp>
+                </p:spTree>
+              </p:cSld>
+            </p:sld>
+        """.trimIndent()
+        val zipBytes = createZip(
+            "ppt/presentation.xml" to presentationXml,
+            "ppt/_rels/presentation.xml.rels" to presRels,
+            "ppt/slides/slide1.xml" to slideXml
+        )
+
+        val result = OoxmlParsers.parsePptx(ByteArrayInputStream(zipBytes))
+        val el = result.slides[0].elements.filterIsInstance<SlideElement.TextShape>().first()
+        assertEquals(-0.10f, el.xRatio ?: 0f, 0.005f)
+        assertEquals(1.1665f, el.yRatio ?: 0f, 0.005f)
+        assertEquals(1.20f, el.wRatio ?: 0f, 0.005f)
+    }
+
+    @Test
+    fun parsesDocxComplexFieldsAndSymbolsWithoutLeakingInstructions() {
+        val docXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p>
+                  <w:r><w:t xml:space="preserve">Visit </w:t></w:r>
+                  <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                  <w:r><w:instrText xml:space="preserve"> HYPERLINK "https://example.org" </w:instrText></w:r>
+                  <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                  <w:r><w:t>UniView Portal</w:t></w:r>
+                  <w:r><w:fldChar w:fldCharType="end"/></w:r>
+                  <w:r><w:t xml:space="preserve"> </w:t></w:r>
+                  <w:r><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>
+                </w:p>
+                <w:p>
+                  <w:r><w:t xml:space="preserve">Page </w:t></w:r>
+                  <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                  <w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+                  <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                  <w:r><w:t>4</w:t></w:r>
+                  <w:r><w:fldChar w:fldCharType="end"/></w:r>
+                  <w:r><w:t xml:space="preserve"> of </w:t></w:r>
+                  <w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>12</w:t></w:r></w:fldSimple>
+                </w:p>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+        val zipBytes = createZip("word/document.xml" to docXml)
+
+        val result = OoxmlParsers.parseDocx(ByteArrayInputStream(zipBytes))
+        val p1 = (result.blocks[0] as WordBlock.Paragraph).spans.joinToString("") { it.text }
+        val p2 = (result.blocks[1] as WordBlock.Paragraph).spans.joinToString("") { it.text }
+
+        assertTrue("Expected link display text & checkmark, got: $p1", p1.contains("UniView Portal") && p1.contains("✓"))
+        assertFalse("Should not leak raw HYPERLINK instrText: $p1", p1.contains("HYPERLINK"))
+        assertEquals("Page 4 of 12", p2)
+    }
+
+    @Test
+    fun parsesXlsxLegacyIndexedPaletteColors() {
+        val wbXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <sheets><sheet name="Indexed" sheetId="1" r:id="rId1"/></sheets>
+            </workbook>
+        """.trimIndent()
+        val wbRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <fonts count="2">
+                <font><sz val="11"/></font>
+                <font><sz val="11"/><color indexed="2"/></font>
+              </fonts>
+              <fills count="4">
+                <fill><patternFill patternType="none"/></fill>
+                <fill><patternFill patternType="gray125"/></fill>
+                <fill><patternFill patternType="solid"><fgColor indexed="12"/></patternFill></fill>
+                <fill><patternFill patternType="solid"><fgColor indexed="64"/></patternFill></fill>
+              </fills>
+              <borders count="1"><border/></borders>
+              <cellXfs count="3">
+                <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+                <xf numFmtId="0" fontId="1" fillId="2" borderId="0" applyFont="1" applyFill="1"/>
+                <xf numFmtId="0" fontId="0" fillId="3" borderId="0" applyFill="1"/>
+              </cellXfs>
+            </styleSheet>
+        """.trimIndent()
+        val sheetXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <sheetData>
+                <row r="1">
+                  <c r="A1" s="1" t="inlineStr"><is><t>RedOnBlue</t></is></c>
+                  <c r="B1" s="2" t="inlineStr"><is><t>AutoFill</t></is></c>
+                </row>
+              </sheetData>
+            </worksheet>
+        """.trimIndent()
+        val zipBytes = createZip(
+            "xl/workbook.xml" to wbXml,
+            "xl/_rels/workbook.xml.rels" to wbRels,
+            "xl/styles.xml" to stylesXml,
+            "xl/worksheets/sheet1.xml" to sheetXml
+        )
+
+        val result = OoxmlParsers.parseXlsx(ByteArrayInputStream(zipBytes))
+        val row = result.sheets[0].rows[0]
+        assertEquals(0xFFFF0000.toInt(), row[0].style.textColorArgb)
+        assertEquals(0xFF0000FF.toInt(), row[0].style.backgroundColorArgb)
+        assertNull(row[1].style.backgroundColorArgb)
     }
 
     @Test(expected = PasswordProtectedDocumentException::class)

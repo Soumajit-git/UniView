@@ -1,0 +1,387 @@
+package com.example.uniview
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import com.example.uniview.model.CellData
+import com.example.uniview.model.CellStyleInfo
+import com.example.uniview.model.DocTableCell
+import com.example.uniview.model.DocTableRow
+import com.example.uniview.model.DocTextAlign
+import com.example.uniview.model.FillStyle
+import com.example.uniview.model.GradientStop
+import com.example.uniview.model.RenderedDocument
+import com.example.uniview.model.RichTextSpan
+import com.example.uniview.model.SheetData
+import com.example.uniview.model.SheetImage
+import com.example.uniview.model.SlideAnimationEffect
+import com.example.uniview.model.SlideData
+import com.example.uniview.model.SlideElement
+import com.example.uniview.model.SlideParagraph
+import com.example.uniview.model.SlideTransitionType
+import com.example.uniview.model.SlideVerticalAlign
+import com.example.uniview.model.WordBlock
+import com.example.uniview.ui.theme.UniViewTheme
+import com.example.uniview.ui.viewer.PresentationDocumentView
+import com.example.uniview.ui.viewer.SpreadsheetDocumentView
+import com.example.uniview.ui.viewer.WordDocumentView
+import com.example.uniview.ui.viewer.renderers.BitmapDecodeCache
+import com.example.uniview.ui.viewer.renderers.decodeSampledBitmap
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.ByteArrayOutputStream
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w411dp-h891dp-xhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class OoxmlFidelityUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val samplePngBytes: ByteArray by lazy {
+        val bmp = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888)
+        Canvas(bmp).drawColor(Color.parseColor("#2563EB"))
+        ByteArrayOutputStream().use { out ->
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            bmp.recycle()
+            out.toByteArray()
+        }
+    }
+
+    @Test
+    fun wordViewRendersBackgroundHeadersFootersIndentSuperSubAndRowSpannedTable() {
+        val doc = RenderedDocument.Word(
+            pageBackgroundColorArgb = 0xFF0F172A.toInt(),
+            pageBackgroundFill = FillStyle(
+                solidColorArgb = 0xFF0F172A.toInt(),
+                gradientStops = listOf(
+                    GradientStop(0f, 0xFF0F172A.toInt()),
+                    GradientStop(1f, 0xFF1E3A8A.toInt())
+                ),
+                gradientAngleDeg = 135f
+            ),
+            headerBlocks = listOf(
+                WordBlock.Paragraph(spans = listOf(RichTextSpan("Confidential Header")))
+            ),
+            footerBlocks = listOf(
+                WordBlock.Paragraph(spans = listOf(RichTextSpan("Page 1 Footer")))
+            ),
+            blocks = listOf(
+                WordBlock.Paragraph(
+                    spans = listOf(
+                        RichTextSpan("Water "),
+                        RichTextSpan("H"),
+                        RichTextSpan("2", subscript = true),
+                        RichTextSpan("O"),
+                        RichTextSpan("[1]", superscript = true)
+                    ),
+                    lineSpacingMultiplier = 1.5f,
+                    firstLineIndentDp = 18f
+                ),
+                WordBlock.Table(
+                    columnWidthsPt = listOf(120f, 160f),
+                    rows = listOf(
+                        DocTableRow(
+                            cells = listOf(
+                                DocTableCell(
+                                    blocks = listOf(WordBlock.Paragraph(listOf(RichTextSpan("Merged RowSpan")))),
+                                    backgroundColorArgb = 0xFFE2E8F0.toInt(),
+                                    rowSpan = 2,
+                                    verticalAlign = SlideVerticalAlign.CENTER
+                                ),
+                                DocTableCell(
+                                    blocks = listOf(WordBlock.Paragraph(listOf(RichTextSpan("Top Right")))),
+                                    backgroundColorArgb = 0xFFFFFFFF.toInt()
+                                )
+                            )
+                        ),
+                        DocTableRow(
+                            cells = listOf(
+                                DocTableCell(
+                                    blocks = emptyList(),
+                                    verticalMergeContinue = true
+                                ),
+                                DocTableCell(
+                                    blocks = listOf(WordBlock.Paragraph(listOf(RichTextSpan("Bottom Right")))),
+                                    backgroundColorArgb = 0xFFF8FAFC.toInt(),
+                                    verticalAlign = SlideVerticalAlign.BOTTOM
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = true, dynamicColor = false) {
+                WordDocumentView(
+                    document = doc,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Confidential Header").assertIsDisplayed()
+        composeRule.onNodeWithText("Water H2O[1]").assertIsDisplayed()
+        composeRule.onNodeWithText("Merged RowSpan").assertIsDisplayed()
+        composeRule.onNodeWithText("Bottom Right").assertIsDisplayed()
+        composeRule.onNodeWithText("Page 1 Footer").assertIsDisplayed()
+    }
+
+    @Test
+    fun spreadsheetViewRendersFrozenPanesFormattedNumbersRotationAndEmbeddedImages() {
+        val sheet = SheetData(
+            name = "Summary",
+            columnCount = 3,
+            frozenRowCount = 1,
+            frozenColCount = 1,
+            rowHeightsDp = mapOf(0 to 42f, 1 to 48f),
+            rows = listOf(
+                listOf(
+                    CellData("Metric", CellStyleInfo(bold = true, backgroundColorArgb = 0xFF1E3A8A.toInt(), textColorArgb = 0xFFFFFFFF.toInt())),
+                    CellData("Revenue", CellStyleInfo(bold = true, align = DocTextAlign.CENTER)),
+                    CellData("Growth", CellStyleInfo(bold = true, rotationDeg = 15f, wrapText = false))
+                ),
+                listOf(
+                    CellData("Q1", CellStyleInfo(verticalAlign = SlideVerticalAlign.TOP)),
+                    CellData("$1,250.00", CellStyleInfo(align = DocTextAlign.END, numberFormat = "$#,##0.00")),
+                    CellData("18.50%", CellStyleInfo(align = DocTextAlign.END, verticalAlign = SlideVerticalAlign.BOTTOM))
+                )
+            ),
+            embeddedImages = listOf(
+                SheetImage(bytes = samplePngBytes, col = 0, row = 2, widthDp = 160f, heightDp = 120f)
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = false, dynamicColor = false) {
+                SpreadsheetDocumentView(
+                    document = RenderedDocument.Spreadsheet(sheets = listOf(sheet)),
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Metric").assertIsDisplayed()
+        composeRule.onNodeWithText("$1,250.00").assertIsDisplayed()
+        composeRule.onNodeWithText("18.50%").assertIsDisplayed()
+        composeRule.onNodeWithText("Embedded Images & Charts").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Worksheet image").assertIsDisplayed()
+    }
+
+    @Test
+    fun presentationViewRendersGradientCustomPathAndClickRevealAnimations() {
+        val doc = RenderedDocument.Presentation(
+            slides = listOf(
+                SlideData(
+                    slideNumber = 1,
+                    backgroundColorArgb = 0xFF0F172A.toInt(),
+                    backgroundFill = FillStyle(
+                        solidColorArgb = 0xFF0F172A.toInt(),
+                        gradientStops = listOf(
+                            GradientStop(0f, 0xFF0F172A.toInt()),
+                            GradientStop(1f, 0xFF1D4ED8.toInt())
+                        ),
+                        gradientAngleDeg = 90f
+                    ),
+                    transitionType = SlideTransitionType.FADE,
+                    transitionDurationMs = 500,
+                    elements = listOf(
+                        SlideElement.TextShape(
+                            xRatio = 0.08f,
+                            yRatio = 0.08f,
+                            wRatio = 0.84f,
+                            hRatio = 0.22f,
+                            rotationDeg = 4f,
+                            flipH = true,
+                            customSvgPathData = "M 0 0 L 1000 0 L 920 1000 L 0 1000 Z",
+                            fillStyle = FillStyle(
+                                solidColorArgb = 0xFF2563EB.toInt(),
+                                gradientStops = listOf(
+                                    GradientStop(0f, 0xFF2563EB.toInt()),
+                                    GradientStop(1f, 0xFF0EA5E9.toInt())
+                                ),
+                                gradientAngleDeg = 45f
+                            ),
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("Always Visible Title", bold = true)))
+                            )
+                        ),
+                        SlideElement.TextShape(
+                            spId = "2",
+                            xRatio = 0.08f,
+                            yRatio = 0.38f,
+                            wRatio = 0.84f,
+                            hRatio = 0.20f,
+                            animationStep = 1,
+                            animationEffect = SlideAnimationEffect.FLY_IN,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("First Animated Bullet")))
+                            )
+                        ),
+                        SlideElement.TextShape(
+                            spId = "3",
+                            xRatio = 0.08f,
+                            yRatio = 0.62f,
+                            wRatio = 0.84f,
+                            hRatio = 0.20f,
+                            animationStep = 2,
+                            animationEffect = SlideAnimationEffect.ZOOM_IN,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("Second Animated Bullet")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = true, dynamicColor = false) {
+                PresentationDocumentView(
+                    document = doc,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Always Visible Title").assertIsDisplayed()
+        composeRule.onNodeWithText("First Animated Bullet").assertDoesNotExist()
+        composeRule.onNodeWithText("Second Animated Bullet").assertDoesNotExist()
+        composeRule.onNodeWithText("Step 0 / 2", substring = true).assertIsDisplayed()
+
+        // Tap slide to advance to Step 1
+        composeRule.onNodeWithText("Always Visible Title").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Step 1 / 2", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("First Animated Bullet").assertIsDisplayed()
+        composeRule.onNodeWithText("Second Animated Bullet").assertDoesNotExist()
+
+        // Tap Show All to reveal remaining animated elements
+        composeRule.onNodeWithText("Show All").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Step 2 / 2", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Second Animated Bullet").assertIsDisplayed()
+
+        // Tap Reset to return to Step 0
+        composeRule.onNodeWithText("Reset").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Step 0 / 2", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun bitmapDecodeCacheDownsamplesAndReusesBitmaps() {
+        BitmapDecodeCache.clear()
+        val hugeBmp = Bitmap.createBitmap(2400, 1600, Bitmap.Config.ARGB_8888)
+        Canvas(hugeBmp).drawColor(Color.parseColor("#0EA5E9"))
+        val hugePng = ByteArrayOutputStream().use { out ->
+            hugeBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            hugeBmp.recycle()
+            out.toByteArray()
+        }
+
+        val first = decodeSampledBitmap(hugePng, maxDimPx = 1024)
+        assertNotNull(first)
+        assertTrue("Expected downsampled width <= 1024, was ${first!!.width}", first.width <= 1024)
+        assertTrue("Expected downsampled height <= 1024, was ${first.height}", first.height <= 1024)
+
+        val second = decodeSampledBitmap(hugePng, maxDimPx = 1024)
+        assertSame("Expected cache hit returning identical Bitmap instance", first, second)
+    }
+
+    @Test
+    fun spreadsheetViewRendersVerticallyMergedCellsAcrossRows() {
+        val sheet = SheetData(
+            name = "VerticalMerge",
+            columnCount = 2,
+            rows = listOf(
+                listOf(
+                    CellData(
+                        value = "Spanning Group",
+                        style = CellStyleInfo(bold = true, verticalAlign = SlideVerticalAlign.CENTER),
+                        rowSpan = 2
+                    ),
+                    CellData(value = "Row 1 Item")
+                ),
+                listOf(
+                    CellData(value = "", isMergedShadow = true),
+                    CellData(value = "Row 2 Item")
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = false, dynamicColor = false) {
+                SpreadsheetDocumentView(
+                    document = RenderedDocument.Spreadsheet(sheets = listOf(sheet)),
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Spanning Group").assertIsDisplayed()
+        composeRule.onNodeWithText("Row 1 Item").assertIsDisplayed()
+        composeRule.onNodeWithText("Row 2 Item").assertIsDisplayed()
+    }
+
+    @Test
+    fun presentationViewRendersBleedShapesAndPositionedImages() {
+        val doc = RenderedDocument.Presentation(
+            slides = listOf(
+                SlideData(
+                    slideNumber = 1,
+                    elements = listOf(
+                        SlideElement.TextShape(
+                            xRatio = -0.10f,
+                            yRatio = 0.05f,
+                            wRatio = 1.20f,
+                            hRatio = 0.18f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("Bleed Header")))
+                            )
+                        ),
+                        SlideElement.ImageElement(
+                            xRatio = 0.25f,
+                            yRatio = 0.35f,
+                            wRatio = 0.50f,
+                            hRatio = 0.45f,
+                            bytes = samplePngBytes
+                        )
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = false, dynamicColor = false) {
+                PresentationDocumentView(
+                    document = doc,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Bleed Header").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Slide image").assertIsDisplayed()
+    }
+}

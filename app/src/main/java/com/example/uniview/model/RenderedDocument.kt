@@ -25,6 +25,42 @@ enum class PlainTextKind {
 }
 
 @Immutable
+data class GradientStop(
+    val position: Float,
+    val colorArgb: Int
+)
+
+@Immutable
+data class FillStyle(
+    val solidColorArgb: Int? = null,
+    val gradientStops: List<GradientStop> = emptyList(),
+    val gradientAngleDeg: Float = 90f,
+    val imageBytes: ByteArray? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FillStyle) return false
+        val bytesEqual = when {
+            imageBytes == null && other.imageBytes == null -> true
+            imageBytes != null && other.imageBytes != null -> imageBytes.contentEquals(other.imageBytes)
+            else -> false
+        }
+        return solidColorArgb == other.solidColorArgb &&
+            gradientStops == other.gradientStops &&
+            gradientAngleDeg == other.gradientAngleDeg &&
+            bytesEqual
+    }
+
+    override fun hashCode(): Int {
+        var result = solidColorArgb ?: 0
+        result = 31 * result + gradientStops.hashCode()
+        result = 31 * result + gradientAngleDeg.hashCode()
+        result = 31 * result + (imageBytes?.contentHashCode() ?: 0)
+        return result
+    }
+}
+
+@Immutable
 data class RichTextSpan(
     val text: String,
     val bold: Boolean = false,
@@ -34,8 +70,16 @@ data class RichTextSpan(
     val fontSizeSp: Float? = null,
     val textColorArgb: Int? = null,
     val highlightColorArgb: Int? = null,
-    val fontFamily: DocFontFamily = DocFontFamily.DEFAULT
+    val fontFamily: DocFontFamily = DocFontFamily.DEFAULT,
+    val superscript: Boolean = false,
+    val subscript: Boolean = false
 )
+
+enum class SlideVerticalAlign {
+    TOP,
+    CENTER,
+    BOTTOM
+}
 
 @Immutable
 data class DocTableCell(
@@ -49,7 +93,8 @@ data class DocTableCell(
     val colSpan: Int = 1,
     val rowSpan: Int = 1,
     val align: DocTextAlign = DocTextAlign.START,
-    val verticalMergeContinue: Boolean = false
+    val verticalMergeContinue: Boolean = false,
+    val verticalAlign: SlideVerticalAlign = SlideVerticalAlign.TOP
 )
 
 @Immutable
@@ -78,7 +123,9 @@ sealed interface WordBlock {
         val leftBorderColorArgb: Int? = null,
         val spacingBeforeDp: Float = 0f,
         val spacingAfterDp: Float = 6f,
-        val isCodeBlock: Boolean = false
+        val isCodeBlock: Boolean = false,
+        val lineSpacingMultiplier: Float = 1.15f,
+        val firstLineIndentDp: Float = 0f
     ) : WordBlock
 
     @Immutable
@@ -127,7 +174,11 @@ data class CellStyleInfo(
     val borderTopArgb: Int? = null,
     val borderBottomArgb: Int? = null,
     val borderLeftArgb: Int? = null,
-    val borderRightArgb: Int? = null
+    val borderRightArgb: Int? = null,
+    val wrapText: Boolean = true,
+    val verticalAlign: SlideVerticalAlign = SlideVerticalAlign.CENTER,
+    val numberFormat: String? = null,
+    val rotationDeg: Float = 0f
 )
 
 @Immutable
@@ -140,11 +191,49 @@ data class CellData(
 )
 
 @Immutable
+data class SheetImage(
+    val bytes: ByteArray,
+    val col: Int = 0,
+    val row: Int = 0,
+    val colSpan: Int = 1,
+    val rowSpan: Int = 1,
+    val widthDp: Float? = null,
+    val heightDp: Float? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SheetImage) return false
+        return bytes.contentEquals(other.bytes) &&
+            col == other.col &&
+            row == other.row &&
+            colSpan == other.colSpan &&
+            rowSpan == other.rowSpan &&
+            widthDp == other.widthDp &&
+            heightDp == other.heightDp
+    }
+
+    override fun hashCode(): Int {
+        var result = bytes.contentHashCode()
+        result = 31 * result + col
+        result = 31 * result + row
+        result = 31 * result + colSpan
+        result = 31 * result + rowSpan
+        result = 31 * result + (widthDp?.hashCode() ?: 0)
+        result = 31 * result + (heightDp?.hashCode() ?: 0)
+        return result
+    }
+}
+
+@Immutable
 data class SheetData(
     val name: String,
     val rows: List<List<CellData>>,
     val columnCount: Int,
-    val columnWidthsDp: List<Float> = emptyList()
+    val columnWidthsDp: List<Float> = emptyList(),
+    val rowHeightsDp: Map<Int, Float> = emptyMap(),
+    val frozenRowCount: Int = 0,
+    val frozenColCount: Int = 0,
+    val embeddedImages: List<SheetImage> = emptyList()
 )
 
 @Immutable
@@ -156,10 +245,22 @@ data class SlideParagraph(
     val bulletChar: String = "•"
 )
 
-enum class SlideVerticalAlign {
-    TOP,
-    CENTER,
-    BOTTOM
+enum class SlideTransitionType {
+    NONE,
+    FADE,
+    PUSH,
+    WIPE,
+    SPLIT,
+    COVER,
+    ZOOM
+}
+
+enum class SlideAnimationEffect {
+    NONE,
+    FADE_IN,
+    FLY_IN,
+    ZOOM_IN,
+    WIPE_IN
 }
 
 sealed interface SlideElement {
@@ -167,6 +268,14 @@ sealed interface SlideElement {
     val yRatio: Float?
     val wRatio: Float?
     val hRatio: Float?
+    val spId: String?
+    val rotationDeg: Float
+    val flipH: Boolean
+    val flipV: Boolean
+    val fillStyle: FillStyle?
+    val customSvgPathData: String?
+    val animationStep: Int?
+    val animationEffect: SlideAnimationEffect
 
     @Immutable
     data class TextShape(
@@ -184,7 +293,15 @@ sealed interface SlideElement {
         val paddingRightPt: Float = 4f,
         val paddingTopPt: Float = 3f,
         val paddingBottomPt: Float = 3f,
-        val paragraphs: List<SlideParagraph>
+        val paragraphs: List<SlideParagraph>,
+        override val spId: String? = null,
+        override val rotationDeg: Float = 0f,
+        override val flipH: Boolean = false,
+        override val flipV: Boolean = false,
+        override val fillStyle: FillStyle? = null,
+        override val customSvgPathData: String? = null,
+        override val animationStep: Int? = null,
+        override val animationEffect: SlideAnimationEffect = SlideAnimationEffect.NONE
     ) : SlideElement
 
     @Immutable
@@ -193,7 +310,15 @@ sealed interface SlideElement {
         override val yRatio: Float? = null,
         override val wRatio: Float? = null,
         override val hRatio: Float? = null,
-        val bytes: ByteArray
+        val bytes: ByteArray,
+        override val spId: String? = null,
+        override val rotationDeg: Float = 0f,
+        override val flipH: Boolean = false,
+        override val flipV: Boolean = false,
+        override val fillStyle: FillStyle? = null,
+        override val customSvgPathData: String? = null,
+        override val animationStep: Int? = null,
+        override val animationEffect: SlideAnimationEffect = SlideAnimationEffect.NONE
     ) : SlideElement {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -202,7 +327,15 @@ sealed interface SlideElement {
                 yRatio == other.yRatio &&
                 wRatio == other.wRatio &&
                 hRatio == other.hRatio &&
-                bytes.contentEquals(other.bytes)
+                bytes.contentEquals(other.bytes) &&
+                spId == other.spId &&
+                rotationDeg == other.rotationDeg &&
+                flipH == other.flipH &&
+                flipV == other.flipV &&
+                fillStyle == other.fillStyle &&
+                customSvgPathData == other.customSvgPathData &&
+                animationStep == other.animationStep &&
+                animationEffect == other.animationEffect
         }
 
         override fun hashCode(): Int {
@@ -211,6 +344,14 @@ sealed interface SlideElement {
             result = 31 * result + (wRatio?.hashCode() ?: 0)
             result = 31 * result + (hRatio?.hashCode() ?: 0)
             result = 31 * result + bytes.contentHashCode()
+            result = 31 * result + (spId?.hashCode() ?: 0)
+            result = 31 * result + rotationDeg.hashCode()
+            result = 31 * result + flipH.hashCode()
+            result = 31 * result + flipV.hashCode()
+            result = 31 * result + (fillStyle?.hashCode() ?: 0)
+            result = 31 * result + (customSvgPathData?.hashCode() ?: 0)
+            result = 31 * result + (animationStep ?: 0)
+            result = 31 * result + animationEffect.hashCode()
             return result
         }
     }
@@ -222,7 +363,15 @@ sealed interface SlideElement {
         override val wRatio: Float? = null,
         override val hRatio: Float? = null,
         val rows: List<DocTableRow>,
-        val columnWidthsPt: List<Float> = emptyList()
+        val columnWidthsPt: List<Float> = emptyList(),
+        override val spId: String? = null,
+        override val rotationDeg: Float = 0f,
+        override val flipH: Boolean = false,
+        override val flipV: Boolean = false,
+        override val fillStyle: FillStyle? = null,
+        override val customSvgPathData: String? = null,
+        override val animationStep: Int? = null,
+        override val animationEffect: SlideAnimationEffect = SlideAnimationEffect.NONE
     ) : SlideElement
 }
 
@@ -234,7 +383,10 @@ data class SlideData(
     val backgroundColorArgb: Int? = null,
     val defaultTextColorArgb: Int? = null,
     val elements: List<SlideElement>,
-    val notes: String? = null
+    val notes: String? = null,
+    val backgroundFill: FillStyle? = null,
+    val transitionType: SlideTransitionType = SlideTransitionType.NONE,
+    val transitionDurationMs: Int = 450
 )
 
 sealed interface XpsElement {
@@ -311,8 +463,14 @@ sealed interface RenderedDocument {
     data class Word(
         val blocks: List<WordBlock>,
         val pageBackgroundColorArgb: Int? = null,
-        val isEmpty: Boolean = blocks.isEmpty()
-    ) : RenderedDocument
+        val isEmpty: Boolean = blocks.isEmpty(),
+        val pageBackgroundFill: FillStyle? = null,
+        val headerBlocks: List<WordBlock> = emptyList(),
+        val footerBlocks: List<WordBlock> = emptyList()
+    ) : RenderedDocument {
+        val hasAnyContent: Boolean
+            get() = !isEmpty || headerBlocks.isNotEmpty() || footerBlocks.isNotEmpty()
+    }
 
     @Immutable
     data class Spreadsheet(
