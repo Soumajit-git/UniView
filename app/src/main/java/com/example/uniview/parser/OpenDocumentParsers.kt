@@ -232,7 +232,8 @@ object OpenDocumentParsers {
 
         val doc = parseXml(contentBytes)
         val pages = findElementsByLocalName(doc.documentElement, "page")
-        if (pages.isEmpty()) {
+        val isTemplatePreview = pages.isEmpty() && masterPages.isNotEmpty()
+        if (pages.isEmpty() && masterPages.isEmpty()) {
             throw CorruptedDocumentException("No slides found in ODP file.")
         }
 
@@ -328,33 +329,49 @@ object OpenDocumentParsers {
             }
         }
 
-        val slides = pages.mapIndexed { idx, pageEl ->
-            val pageStyle = pageEl.attributeLocal("style-name")?.let { styles[it] }
-            val masterPage = pageEl.attributeLocal("master-page-name")?.let { masterPages[it] }
-            val masterStyle = masterPage?.attributeLocal("style-name")?.let { styles[it] }
-
-            val elements = mutableListOf<SlideElement>()
-            if (masterPage != null) {
-                extractOdpElements(masterPage, elements, skipPlaceholders = true)
+        val slides = if (isTemplatePreview) {
+            masterPages.values.mapIndexed { idx, masterEl ->
+                val masterStyle = masterEl.attributeLocal("style-name")?.let { styles[it] }
+                val elements = mutableListOf<SlideElement>()
+                extractOdpElements(masterEl, elements, skipPlaceholders = false)
+                SlideData(
+                    slideNumber = idx + 1,
+                    widthPt = pageWidthPt,
+                    heightPt = pageHeightPt,
+                    backgroundColorArgb = masterStyle?.bgColorArgb,
+                    elements = elements,
+                    notes = masterEl.attributeLocal("name")?.let { "Template Master: $it" }
+                )
             }
-            extractOdpElements(pageEl, elements, skipPlaceholders = false)
+        } else {
+            pages.mapIndexed { idx, pageEl ->
+                val pageStyle = pageEl.attributeLocal("style-name")?.let { styles[it] }
+                val masterPage = pageEl.attributeLocal("master-page-name")?.let { masterPages[it] }
+                val masterStyle = masterPage?.attributeLocal("style-name")?.let { styles[it] }
 
-            val notesEl = findFirstChildLocal(pageEl, "notes")
-            val notesText = notesEl?.let { n ->
-                findElementsByLocalName(n, "p")
-                    .mapNotNull { it.textContent?.trim()?.takeIf { t -> t.isNotEmpty() } }
-                    .joinToString("\n")
-                    .takeIf { it.isNotBlank() }
+                val elements = mutableListOf<SlideElement>()
+                if (masterPage != null) {
+                    extractOdpElements(masterPage, elements, skipPlaceholders = true)
+                }
+                extractOdpElements(pageEl, elements, skipPlaceholders = false)
+
+                val notesEl = findFirstChildLocal(pageEl, "notes")
+                val notesText = notesEl?.let { n ->
+                    findElementsByLocalName(n, "p")
+                        .mapNotNull { it.textContent?.trim()?.takeIf { t -> t.isNotEmpty() } }
+                        .joinToString("\n")
+                        .takeIf { it.isNotBlank() }
+                }
+
+                SlideData(
+                    slideNumber = idx + 1,
+                    widthPt = pageWidthPt,
+                    heightPt = pageHeightPt,
+                    backgroundColorArgb = pageStyle?.bgColorArgb ?: masterStyle?.bgColorArgb,
+                    elements = elements,
+                    notes = notesText
+                )
             }
-
-            SlideData(
-                slideNumber = idx + 1,
-                widthPt = pageWidthPt,
-                heightPt = pageHeightPt,
-                backgroundColorArgb = pageStyle?.bgColorArgb ?: masterStyle?.bgColorArgb,
-                elements = elements,
-                notes = notesText
-            )
         }
 
         return RenderedDocument.Presentation(slides = slides)

@@ -309,6 +309,19 @@ private class RenderedContentPrintAdapter(
                                     )
                                 }
                             }
+                            is SlideElement.ChartElement -> {
+                                val chartSummary = element.chart.series.joinToString("; ") { ser ->
+                                    "${ser.name}: ${ser.values.take(6).joinToString(", ")}"
+                                }
+                                add(
+                                    PrintBlock.TextBlock(
+                                        text = "[Chart: ${element.chart.title}] $chartSummary",
+                                        textSizePt = 11f,
+                                        isItalic = true,
+                                        spacingAfterPx = 8f
+                                    )
+                                )
+                            }
                             is SlideElement.ImageElement -> Unit
                         }
                     }

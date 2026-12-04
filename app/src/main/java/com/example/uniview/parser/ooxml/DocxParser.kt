@@ -11,10 +11,13 @@ import com.example.uniview.model.RenderedDocument
 import com.example.uniview.model.RichTextSpan
 import com.example.uniview.model.SlideVerticalAlign
 import com.example.uniview.model.WordBlock
+import com.example.uniview.parser.ooxml.OoxmlXmlUtils.DEFAULT_CLR_MAP
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.RelEntry
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.attributeLocalOrNs
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.classifyFontFamily
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.directChildrenUnwrapped
+import com.example.uniview.parser.ooxml.OoxmlXmlUtils.extractColorContainer
+import com.example.uniview.parser.ooxml.OoxmlXmlUtils.extractDrawingSolidColor
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.findElementsByLocalName
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.findFirstChildLocal
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.mergeAdjacentSpans
@@ -32,6 +35,8 @@ import java.io.InputStream
 import kotlin.math.roundToInt
 
 internal object DocxParser {
+
+    private val BEHIND_ZINDEX_REGEX = Regex("""z-index\s*:\s*-""")
 
     private class DocxBackgroundCollector(
         var fillStyle: FillStyle? = null
@@ -363,11 +368,17 @@ internal object DocxParser {
     ): List<String> {
         val orderedIds = mutableListOf<String>()
         val allRefs = findElementsByLocalName(body, refLocalName)
+        val hasTitlePg = findElementsByLocalName(body, "titlePg").isNotEmpty()
+        val firstRefs = if (hasTitlePg) {
+            allRefs.filter { it.attributeLocalOrNs("type").equals("first", ignoreCase = true) }
+        } else {
+            emptyList()
+        }
         val defaultRefs = allRefs.filter {
             val t = it.attributeLocalOrNs("type")
             t.isNullOrBlank() || t.equals("default", ignoreCase = true)
         }
-        val chosenRefs = defaultRefs.ifEmpty { allRefs.take(1) }
+        val chosenRefs = (firstRefs + defaultRefs).ifEmpty { allRefs.take(1) }
         for (ref in chosenRefs) {
             val rId = ref.attributeLocalOrNs("id") ?: continue
             if (rId !in orderedIds) orderedIds.add(rId)
@@ -806,6 +817,7 @@ internal object DocxParser {
                         hyperlinkIds = hyperlinkIds,
                         entries = entries,
                         listCounters = listCounters,
+                        extraParaDefaults = extraParaDefaults,
                         bgCollector = bgCollector,
                         isHeaderOrFooter = isHeaderOrFooter
                     )
@@ -1008,6 +1020,8 @@ internal object DocxParser {
         walk(element)
     }
 
+    private enum class DocxBehindMode { NONE, WATERMARK, FULL_PAGE }
+
     private fun extractDocxDrawing(
         drawingEl: Element,
         align: DocTextAlign,
@@ -1022,7 +1036,12 @@ internal object DocxParser {
         bgCollector: DocxBackgroundCollector?,
         isHeaderOrFooter: Boolean
     ) {
-        fun walkDrawing(el: Element, extentPt: Pair<Float?, Float?>, isBehindPageBg: Boolean) {
+        fun walkDrawing(
+            el: Element,
+            extentPt: Pair<Float?, Float?>,
+            behindMode: DocxBehindMode,
+            shapeBgArgb: Int?
+        ) {
             for (child in directChildrenUnwrapped(el)) {
                 val name = child.localName ?: child.nodeName.substringAfter(':')
                 when (name) {
@@ -1030,7 +1049,7 @@ internal object DocxParser {
                         val extent = findFirstChildLocal(child, "extent")
                         val wPt = extent?.getAttribute("cx")?.toFloatOrNull()?.div(12_700f)?.takeIf { it > 1f }
                         val hPt = extent?.getAttribute("cy")?.toFloatOrNull()?.div(12_700f)?.takeIf { it > 1f }
-                        walkDrawing(child, wPt to hPt, false)
+                        walkDrawing(child, wPt to hPt, DocxBehindMode.NONE, shapeBgArgb)
                     }
                     "anchor" -> {
                         val extent = findFirstChildLocal(child, "extent")
@@ -1039,19 +1058,32 @@ internal object DocxParser {
                         val behindDoc = child.attributeLocalOrNs("behindDoc").let {
                             it == "1" || it.equals("true", ignoreCase = true)
                         }
-                        val isLargeBg = (wPt ?: 0f) >= 380f && (hPt ?: 0f) >= 500f
-                        val isHeaderBg = isHeaderOrFooter && behindDoc && (wPt == null || wPt >= 250f)
-                        val promoteAsPageBg = behindDoc && (isLargeBg || isHeaderBg)
-                        walkDrawing(child, wPt to hPt, promoteAsPageBg)
+                        val nextBehind = if (behindDoc) {
+                            val isLargeBg = (wPt ?: 0f) >= 380f && (hPt ?: 0f) >= 500f
+                            if (isLargeBg) DocxBehindMode.FULL_PAGE else DocxBehindMode.WATERMARK
+                        } else {
+                            DocxBehindMode.NONE
+                        }
+                        walkDrawing(child, wPt to hPt, nextBehind, shapeBgArgb)
+                    }
+                    "wsp" -> {
+                        val localBg = extractDrawingShapeFillColor(child, themeColorMap) ?: shapeBgArgb
+                        walkDrawing(child, extentPt, behindMode, localBg)
                     }
                     "blip" -> {
                         val rId = child.attributeLocalOrNs("embed") ?: child.attributeLocalOrNs("link")
                         val targetPath = rId?.let { docRels[it] }
                         val imgBytes = targetPath?.let { entries[it] }
                         if (imgBytes != null) {
-                            if (isBehindPageBg && bgCollector != null && bgCollector.fillStyle?.imageBytes == null) {
-                                val existing = bgCollector.fillStyle
-                                bgCollector.fillStyle = (existing ?: FillStyle()).copy(imageBytes = imgBytes)
+                            if (behindMode != DocxBehindMode.NONE) {
+                                if (bgCollector != null && bgCollector.fillStyle?.imageBytes == null) {
+                                    val existing = bgCollector.fillStyle
+                                    bgCollector.fillStyle = (existing ?: FillStyle()).copy(
+                                        imageBytes = imgBytes,
+                                        imageAlpha = 0.2f,
+                                        imageFitCenter = behindMode == DocxBehindMode.WATERMARK
+                                    )
+                                }
                             } else {
                                 outBlocks.add(
                                     WordBlock.ImageBlock(
@@ -1065,6 +1097,7 @@ internal object DocxParser {
                         }
                     }
                     "txbxContent" -> {
+                        val shapeDefaults = shapeBgArgb?.let { DocxParaStyle(bgColorArgb = it) }
                         extractDocxBlocks(
                             container = child,
                             styles = styles,
@@ -1075,15 +1108,37 @@ internal object DocxParser {
                             entries = entries,
                             listCounters = listCounters,
                             outBlocks = outBlocks,
+                            extraParaDefaults = shapeDefaults,
                             bgCollector = bgCollector,
                             isHeaderOrFooter = isHeaderOrFooter
                         )
                     }
-                    else -> walkDrawing(child, extentPt, isBehindPageBg)
+                    else -> walkDrawing(child, extentPt, behindMode, shapeBgArgb)
                 }
             }
         }
-        walkDrawing(drawingEl, null to null, false)
+        walkDrawing(drawingEl, null to null, DocxBehindMode.NONE, null)
+    }
+
+    private fun extractDrawingShapeFillColor(wspEl: Element, themeColorMap: Map<String, Int>): Int? {
+        val spPr = findFirstChildLocal(wspEl, "spPr")
+        if (spPr != null) {
+            if (findFirstChildLocal(spPr, "noFill") != null) return null
+            findFirstChildLocal(spPr, "solidFill")?.let { solid ->
+                extractDrawingSolidColor(solid, themeColorMap, DEFAULT_CLR_MAP)?.let { return it }
+            }
+            findFirstChildLocal(spPr, "gradFill")?.let { grad ->
+                findElementsByLocalName(grad, "gs").firstOrNull()?.let { gs ->
+                    extractColorContainer(gs, themeColorMap, DEFAULT_CLR_MAP)?.let { return it }
+                }
+            }
+        }
+        val styleEl = findFirstChildLocal(wspEl, "style")
+        val fillRef = styleEl?.let { findFirstChildLocal(it, "fillRef") }
+        if (fillRef != null && fillRef.getAttribute("idx") != "0") {
+            extractColorContainer(fillRef, themeColorMap, DEFAULT_CLR_MAP)?.let { return it }
+        }
+        return null
     }
 
     private fun extractDocxPict(
@@ -1100,14 +1155,31 @@ internal object DocxParser {
         bgCollector: DocxBackgroundCollector?,
         isHeaderOrFooter: Boolean
     ) {
-        fun walkPict(el: Element, shapeSizePt: Pair<Float?, Float?>) {
+        fun walkPict(
+            el: Element,
+            shapeSizePt: Pair<Float?, Float?>,
+            shapeBgArgb: Int?,
+            isBehindZIndex: Boolean
+        ) {
             for (child in directChildrenUnwrapped(el)) {
                 val name = child.localName ?: child.nodeName.substringAfter(':')
                 when (name) {
                     "shape", "rect", "oval", "roundrect", "group" -> {
-                        val parsedSize = parseVmlStyleSizePt(child.getAttribute("style"))
+                        val styleStr = child.getAttribute("style")
+                        val parsedSize = parseVmlStyleSizePt(styleStr)
                         val nextSize = (parsedSize.first ?: shapeSizePt.first) to (parsedSize.second ?: shapeSizePt.second)
-                        walkPict(child, nextSize)
+                        val fillEl = findFirstChildLocal(child, "fill")
+                        val filledAttr = child.getAttribute("filled")
+                        val isUnfilled = filledAttr.equals("f", true) || filledAttr.equals("false", true)
+                        val vmlColor = if (isUnfilled) {
+                            null
+                        } else {
+                            parseWordHexColor(child.getAttribute("fillcolor"))
+                                ?: fillEl?.let { parseWordHexColor(it.getAttribute("color")) }
+                                ?: shapeBgArgb
+                        }
+                        val behind = isBehindZIndex || BEHIND_ZINDEX_REGEX.containsMatchIn(styleStr.lowercase())
+                        walkPict(child, nextSize, vmlColor, behind)
                     }
                     "textpath" -> {
                         val watermarkText = child.getAttribute("string").trim()
@@ -1136,9 +1208,15 @@ internal object DocxParser {
                             val isLargeBehindHeader = isHeaderOrFooter &&
                                 (shapeSizePt.first ?: 0f) >= 380f &&
                                 (shapeSizePt.second ?: 0f) >= 500f
-                            if (isLargeBehindHeader && bgCollector != null && bgCollector.fillStyle?.imageBytes == null) {
-                                val existing = bgCollector.fillStyle
-                                bgCollector.fillStyle = (existing ?: FillStyle()).copy(imageBytes = imgBytes)
+                            if (isBehindZIndex || isLargeBehindHeader) {
+                                if (bgCollector != null && bgCollector.fillStyle?.imageBytes == null) {
+                                    val existing = bgCollector.fillStyle
+                                    bgCollector.fillStyle = (existing ?: FillStyle()).copy(
+                                        imageBytes = imgBytes,
+                                        imageAlpha = 0.2f,
+                                        imageFitCenter = !isLargeBehindHeader
+                                    )
+                                }
                             } else {
                                 outBlocks.add(
                                     WordBlock.ImageBlock(
@@ -1152,6 +1230,7 @@ internal object DocxParser {
                         }
                     }
                     "txbxContent" -> {
+                        val shapeDefaults = shapeBgArgb?.let { DocxParaStyle(bgColorArgb = it) }
                         extractDocxBlocks(
                             container = child,
                             styles = styles,
@@ -1162,15 +1241,16 @@ internal object DocxParser {
                             entries = entries,
                             listCounters = listCounters,
                             outBlocks = outBlocks,
+                            extraParaDefaults = shapeDefaults,
                             bgCollector = bgCollector,
                             isHeaderOrFooter = isHeaderOrFooter
                         )
                     }
-                    else -> walkPict(child, shapeSizePt)
+                    else -> walkPict(child, shapeSizePt, shapeBgArgb, isBehindZIndex)
                 }
             }
         }
-        walkPict(pictEl, null to null)
+        walkPict(pictEl, null to null, null, false)
     }
 
     private fun parseVmlStyleSizePt(styleAttr: String?): Pair<Float?, Float?> {
@@ -1451,6 +1531,7 @@ internal object DocxParser {
         hyperlinkIds: Set<String>,
         entries: Map<String, ByteArray>,
         listCounters: MutableMap<Pair<String, Int>, Int>,
+        extraParaDefaults: DocxParaStyle? = null,
         bgCollector: DocxBackgroundCollector? = null,
         isHeaderOrFooter: Boolean = false
     ): WordBlock.Table? {
@@ -1477,15 +1558,33 @@ internal object DocxParser {
         val useHBand = tblLook?.attributeLocalOrNs("noHBand")?.let { it != "1" && !it.equals("true", true) } ?: true
         val useVBand = tblLook?.attributeLocalOrNs("noVBand")?.let { it == "0" || it.equals("false", true) } ?: false
 
-        val tblGrid = findFirstChildLocal(tblEl, "tblGrid")
-        val colWidthsPt = tblGrid?.let { grid ->
-            findElementsByLocalName(grid, "gridCol").mapNotNull { col ->
-                col.attributeLocalOrNs("w")?.toFloatOrNull()?.div(20f)?.coerceIn(36f, 480f)
-            }
-        }.orEmpty()
-
         val trElements = directChildrenUnwrapped(tblEl).filter {
             (it.localName ?: it.nodeName.substringAfter(':')) == "tr"
+        }
+
+        val tblGrid = findFirstChildLocal(tblEl, "tblGrid")
+        val gridWidthsPt = tblGrid?.let { grid ->
+            findElementsByLocalName(grid, "gridCol").mapNotNull { col ->
+                col.attributeLocalOrNs("w")?.toFloatOrNull()?.div(20f)?.coerceIn(24f, 1200f)
+            }
+        }.orEmpty()
+        val colWidthsPt = if (gridWidthsPt.isNotEmpty()) {
+            gridWidthsPt
+        } else {
+            val firstTr = trElements.firstOrNull()
+            val firstCells = firstTr?.let { tr ->
+                directChildrenUnwrapped(tr).filter { (it.localName ?: it.nodeName.substringAfter(':')) == "tc" }
+            }.orEmpty()
+            firstCells.mapNotNull { tc ->
+                val tcW = findFirstChildLocal(tc, "tcPr")?.let { findFirstChildLocal(it, "tcW") }
+                val wRaw = tcW?.attributeLocalOrNs("w")?.toFloatOrNull() ?: return@mapNotNull null
+                val wType = tcW.attributeLocalOrNs("type").orEmpty().lowercase()
+                when (wType) {
+                    "pct" -> ((wRaw / 50f) * 5f).coerceIn(24f, 1200f)
+                    "dxa", "" -> (wRaw / 20f).coerceIn(24f, 1200f)
+                    else -> null
+                }
+            }
         }
 
         val mutableRows = mutableListOf<MutableList<DocTableCell>>()
@@ -1548,7 +1647,7 @@ internal object DocxParser {
                     parseWordHexColor(shd.attributeLocalOrNs("fill"))
                         ?: resolveWordThemeAttribute(shd, "themeFill", "themeFillTint", "themeFillShade", themeColorMap)
                 }
-                val bg = explicitBg ?: condBg
+                val bg = explicitBg ?: condBg ?: extraParaDefaults?.bgColorArgb
 
                 val tcBordersEl = tcPr?.let { findFirstChildLocal(it, "tcBorders") }
                 val tcTop = tcBordersEl?.let { parseDocxBorderSide(it, "top", themeColorMap) }

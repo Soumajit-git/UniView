@@ -35,7 +35,9 @@ data class FillStyle(
     val solidColorArgb: Int? = null,
     val gradientStops: List<GradientStop> = emptyList(),
     val gradientAngleDeg: Float = 90f,
-    val imageBytes: ByteArray? = null
+    val imageBytes: ByteArray? = null,
+    val imageAlpha: Float = 1f,
+    val imageFitCenter: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -48,7 +50,9 @@ data class FillStyle(
         return solidColorArgb == other.solidColorArgb &&
             gradientStops == other.gradientStops &&
             gradientAngleDeg == other.gradientAngleDeg &&
-            bytesEqual
+            bytesEqual &&
+            imageAlpha == other.imageAlpha &&
+            imageFitCenter == other.imageFitCenter
     }
 
     override fun hashCode(): Int {
@@ -56,6 +60,8 @@ data class FillStyle(
         result = 31 * result + gradientStops.hashCode()
         result = 31 * result + gradientAngleDeg.hashCode()
         result = 31 * result + (imageBytes?.contentHashCode() ?: 0)
+        result = 31 * result + imageAlpha.hashCode()
+        result = 31 * result + imageFitCenter.hashCode()
         return result
     }
 }
@@ -178,7 +184,11 @@ data class CellStyleInfo(
     val wrapText: Boolean = true,
     val verticalAlign: SlideVerticalAlign = SlideVerticalAlign.CENTER,
     val numberFormat: String? = null,
-    val rotationDeg: Float = 0f
+    val rotationDeg: Float = 0f,
+    val strikethrough: Boolean = false,
+    val isHyperlink: Boolean = false,
+    val dataBarFraction: Float? = null,
+    val dataBarColorArgb: Int? = null
 )
 
 @Immutable
@@ -187,7 +197,25 @@ data class CellData(
     val style: CellStyleInfo = CellStyleInfo(),
     val colSpan: Int = 1,
     val rowSpan: Int = 1,
-    val isMergedShadow: Boolean = false
+    val isMergedShadow: Boolean = false,
+    val formula: String? = null,
+    val comment: String? = null,
+    val hyperlinkUrl: String? = null
+)
+
+@Immutable
+data class ChartSeries(
+    val name: String,
+    val categories: List<String>,
+    val values: List<Double>,
+    val colorArgb: Int? = null
+)
+
+@Immutable
+data class SheetChart(
+    val title: String,
+    val chartType: String,
+    val series: List<ChartSeries>
 )
 
 @Immutable
@@ -233,7 +261,11 @@ data class SheetData(
     val rowHeightsDp: Map<Int, Float> = emptyMap(),
     val frozenRowCount: Int = 0,
     val frozenColCount: Int = 0,
-    val embeddedImages: List<SheetImage> = emptyList()
+    val embeddedImages: List<SheetImage> = emptyList(),
+    val showGridLines: Boolean = true,
+    val tabColorArgb: Int? = null,
+    val charts: List<SheetChart> = emptyList(),
+    val textAnnotations: List<String> = emptyList()
 )
 
 @Immutable
@@ -242,7 +274,11 @@ data class SlideParagraph(
     val align: DocTextAlign = DocTextAlign.START,
     val indentLevel: Int = 0,
     val isBullet: Boolean = false,
-    val bulletChar: String = "•"
+    val bulletChar: String = "•",
+    val lineSpacingMultiplier: Float = 1.12f,
+    val spacingBeforePt: Float = 0f,
+    val spacingAfterPt: Float = 0f,
+    val bulletColorArgb: Int? = null
 )
 
 enum class SlideTransitionType {
@@ -301,7 +337,8 @@ sealed interface SlideElement {
         override val fillStyle: FillStyle? = null,
         override val customSvgPathData: String? = null,
         override val animationStep: Int? = null,
-        override val animationEffect: SlideAnimationEffect = SlideAnimationEffect.NONE
+        override val animationEffect: SlideAnimationEffect = SlideAnimationEffect.NONE,
+        val isDashed: Boolean = false
     ) : SlideElement
 
     @Immutable
@@ -373,6 +410,23 @@ sealed interface SlideElement {
         override val animationStep: Int? = null,
         override val animationEffect: SlideAnimationEffect = SlideAnimationEffect.NONE
     ) : SlideElement
+
+    @Immutable
+    data class ChartElement(
+        override val xRatio: Float? = null,
+        override val yRatio: Float? = null,
+        override val wRatio: Float? = null,
+        override val hRatio: Float? = null,
+        val chart: SheetChart,
+        override val spId: String? = null,
+        override val rotationDeg: Float = 0f,
+        override val flipH: Boolean = false,
+        override val flipV: Boolean = false,
+        override val fillStyle: FillStyle? = null,
+        override val customSvgPathData: String? = null,
+        override val animationStep: Int? = null,
+        override val animationEffect: SlideAnimationEffect = SlideAnimationEffect.NONE
+    ) : SlideElement
 }
 
 @Immutable
@@ -386,7 +440,8 @@ data class SlideData(
     val notes: String? = null,
     val backgroundFill: FillStyle? = null,
     val transitionType: SlideTransitionType = SlideTransitionType.NONE,
-    val transitionDurationMs: Int = 450
+    val transitionDurationMs: Int = 450,
+    val isHidden: Boolean = false
 )
 
 sealed interface XpsElement {

@@ -36,6 +36,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _isValidating = MutableStateFlow(false)
     val isValidating: StateFlow<Boolean> = _isValidating.asStateFlow()
 
+    private val _unavailableUris = MutableStateFlow<Set<String>>(emptySet())
+    val unavailableUris: StateFlow<Set<String>> = _unavailableUris.asStateFlow()
+
     private val _events = MutableSharedFlow<HomeEvent>()
     val events = _events.asSharedFlow()
 
@@ -56,29 +59,21 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     missingUris.add(doc.uriString)
                 }
             }
-            if (missingUris.isNotEmpty()) {
-                repository.removeDocuments(missingUris)
-                val message = if (missingUris.size == 1) {
-                    "An unavailable document was removed from Recent Files."
-                } else {
-                    "${missingUris.size} unavailable documents were removed from Recent Files."
-                }
-                _events.emit(HomeEvent.ShowMessage(message))
-            }
+            _unavailableUris.value = missingUris
         }
     }
 
     fun onDocumentPicked(uri: Uri) {
         viewModelScope.launch {
             val context = getApplication<Application>()
-            DocumentMetadataResolver.takePersistableReadPermission(context, uri)
-            val resolved = DocumentMetadataResolver.resolveRecentDocument(context, uri)
+            val resolved = DocumentMetadataResolver.resolveAndPersistRecentDocument(context, uri)
             if (resolved == null) {
                 _events.emit(
                     HomeEvent.ShowMessage("Unsupported file format. Please choose a supported document or text file.")
                 )
                 return@launch
             }
+            _unavailableUris.value = _unavailableUris.value - resolved.uriString
             repository.upsertDocument(resolved)
             _events.emit(HomeEvent.OpenViewer(resolved))
         }
@@ -87,14 +82,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun onExternalUriReceived(uri: Uri) {
         viewModelScope.launch {
             val context = getApplication<Application>()
-            DocumentMetadataResolver.takePersistableReadPermission(context, uri)
-            val resolved = DocumentMetadataResolver.resolveRecentDocument(context, uri)
+            val resolved = DocumentMetadataResolver.resolveAndPersistRecentDocument(context, uri)
             if (resolved == null) {
                 _events.emit(
                     HomeEvent.ShowMessage("This file format is not supported by UniView.")
                 )
                 return@launch
             }
+            _unavailableUris.value = _unavailableUris.value - resolved.uriString
             repository.upsertDocument(resolved)
             _events.emit(HomeEvent.OpenViewer(resolved))
         }
@@ -108,13 +103,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 val uri = runCatching { Uri.parse(document.uriString) }.getOrNull()
                 val accessible = uri != null && DocumentMetadataResolver.isUriAccessible(context, uri)
                 if (!accessible) {
-                    repository.removeDocument(document.uriString)
+                    _unavailableUris.value = _unavailableUris.value + document.uriString
                     _events.emit(
-                        HomeEvent.ShowMessage("\"${document.displayName}\" is no longer accessible and was removed from Recent Files.")
+                        HomeEvent.ShowMessage("\"${document.displayName}\" is currently unavailable. Tap More to remove it.")
                     )
                     return@launch
                 }
 
+                _unavailableUris.value = _unavailableUris.value - document.uriString
                 val refreshed = DocumentMetadataResolver.resolveRecentDocument(
                     context = context,
                     uri = uri,
@@ -132,6 +128,30 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun removeFromRecent(uriString: String) {
         viewModelScope.launch {
             repository.removeDocument(uriString)
+            _unavailableUris.value = _unavailableUris.value - uriString
+            DocumentMetadataResolver.deleteCachedFileIfOwned(getApplication(), uriString)
+        }
+    }
+
+    fun clearUnavailable() {
+        viewModelScope.launch {
+            val toRemove = _unavailableUris.value
+            if (toRemove.isEmpty()) return@launch
+            repository.removeDocuments(toRemove)
+            toRemove.forEach { uriString ->
+                DocumentMetadataResolver.deleteCachedFileIfOwned(getApplication(), uriString)
+            }
+            _unavailableUris.value = emptySet()
+        }
+    }
+
+    fun clearAllRecent() {
+        viewModelScope.launch {
+            val current = repository.recentDocuments.first()
+            if (current.isEmpty()) return@launch
+            repository.removeDocuments(current.map { it.uriString }.toSet())
+            DocumentMetadataResolver.clearAllCachedFiles(getApplication())
+            _unavailableUris.value = emptySet()
         }
     }
 }

@@ -5,14 +5,19 @@ import android.graphics.Canvas
 import android.graphics.Color
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import com.example.uniview.model.CellData
 import com.example.uniview.model.CellStyleInfo
+import com.example.uniview.model.ChartSeries
 import com.example.uniview.model.DocTableCell
 import com.example.uniview.model.DocTableRow
 import com.example.uniview.model.DocTextAlign
@@ -20,6 +25,7 @@ import com.example.uniview.model.FillStyle
 import com.example.uniview.model.GradientStop
 import com.example.uniview.model.RenderedDocument
 import com.example.uniview.model.RichTextSpan
+import com.example.uniview.model.SheetChart
 import com.example.uniview.model.SheetData
 import com.example.uniview.model.SheetImage
 import com.example.uniview.model.SlideAnimationEffect
@@ -383,5 +389,236 @@ class OoxmlFidelityUiTest {
 
         composeRule.onNodeWithText("Bleed Header").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Slide image").assertIsDisplayed()
+    }
+
+    @Test
+    fun presentationModeEntersFullscreenAndRevealsTimingStepsOnTap() {
+        val doc = RenderedDocument.Presentation(
+            slides = listOf(
+                SlideData(
+                    slideNumber = 1,
+                    transitionType = SlideTransitionType.FADE,
+                    elements = listOf(
+                        SlideElement.TextShape(
+                            xRatio = 0.08f,
+                            yRatio = 0.08f,
+                            wRatio = 0.84f,
+                            hRatio = 0.22f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("Keynote Title", bold = true)))
+                            )
+                        ),
+                        SlideElement.TextShape(
+                            spId = "2",
+                            xRatio = 0.08f,
+                            yRatio = 0.36f,
+                            wRatio = 0.84f,
+                            hRatio = 0.20f,
+                            animationStep = 1,
+                            animationEffect = SlideAnimationEffect.FADE_IN,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("Step One Point")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = true, dynamicColor = false) {
+                PresentationDocumentView(
+                    document = doc,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Present").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Slide 1 / 1  •  Step 0 / 1").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Step One Point").assertCountEquals(0)
+
+        composeRule.onAllNodesWithText("Keynote Title").onLast().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Slide 1 / 1  •  Step 1 / 1").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Step One Point").assertCountEquals(1)
+
+        composeRule.onNodeWithContentDescription("Exit presentation mode").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Slide 1 of 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun spreadsheetViewSupportsCellInspectorSearchChartsAndAnnotations() {
+        val sheet1 = SheetData(
+            name = "Sales",
+            tabColorArgb = 0xFF10B981.toInt(),
+            columnCount = 2,
+            showGridLines = false,
+            rows = listOf(
+                listOf(
+                    CellData(
+                        value = "420",
+                        formula = "SUM(B1:B2)",
+                        comment = "Verified Q1",
+                        hyperlinkUrl = "#Details!A1",
+                        style = CellStyleInfo(
+                            dataBarFraction = 0.85f,
+                            dataBarColorArgb = 0xFF2563EB.toInt(),
+                            isHyperlink = true
+                        )
+                    ),
+                    CellData(
+                        value = "DeprecatedItem",
+                        style = CellStyleInfo(strikethrough = true)
+                    )
+                )
+            ),
+            charts = listOf(
+                SheetChart(
+                    title = "Monthly Sales",
+                    chartType = "bar",
+                    series = listOf(
+                        ChartSeries(
+                            name = "Units",
+                            categories = listOf("Jan", "Feb"),
+                            values = listOf(100.0, 200.0),
+                            colorArgb = 0xFF2563EB.toInt()
+                        )
+                    )
+                )
+            ),
+            textAnnotations = listOf("Audit Callout")
+        )
+        val sheet2 = SheetData(
+            name = "Details",
+            columnCount = 1,
+            rows = listOf(listOf(CellData("Target Detail Row")))
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = false, dynamicColor = false) {
+                SpreadsheetDocumentView(
+                    document = RenderedDocument.Spreadsheet(sheets = listOf(sheet1, sheet2)),
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        // Tap cell to inspect formula + comment + internal hyperlink
+        composeRule.onNodeWithText("420").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("=SUM(B1:B2)  →  420", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Note: Verified Q1").assertIsDisplayed()
+
+        // Search inside sheet
+        composeRule.onNodeWithContentDescription("Search sheet").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Find in Sales…").performTextInput("Deprecated")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("1/1").assertIsDisplayed()
+
+        // Click Open on internal #Details!A1 link to jump to Details tab
+        composeRule.onNodeWithText("Open").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Target Detail Row").assertIsDisplayed()
+    }
+
+    @Test
+    fun presentationViewRendersChartsDashedShapesHiddenBadgeOverviewAndSearch() {
+        val doc = RenderedDocument.Presentation(
+            slides = listOf(
+                SlideData(
+                    slideNumber = 1,
+                    isHidden = true,
+                    elements = listOf(
+                        SlideElement.TextShape(
+                            xRatio = 0.05f,
+                            yRatio = 0.05f,
+                            wRatio = 0.45f,
+                            hRatio = 0.35f,
+                            borderColorArgb = 0xFFEF4444.toInt(),
+                            isDashed = true,
+                            paragraphs = listOf(
+                                SlideParagraph(
+                                    isBullet = true,
+                                    bulletChar = "A.",
+                                    bulletColorArgb = 0xFF10B981.toInt(),
+                                    spans = listOf(RichTextSpan("First Slide Bullet"))
+                                )
+                            )
+                        ),
+                        SlideElement.ChartElement(
+                            xRatio = 0.52f,
+                            yRatio = 0.05f,
+                            wRatio = 0.43f,
+                            hRatio = 0.50f,
+                            chart = SheetChart(
+                                title = "Slide Revenue",
+                                chartType = "bar",
+                                series = listOf(
+                                    ChartSeries(
+                                        name = "2026",
+                                        categories = listOf("Q1"),
+                                        values = listOf(80.0),
+                                        colorArgb = 0xFF2563EB.toInt()
+                                    )
+                                )
+                            )
+                        )
+                    )
+                ),
+                SlideData(
+                    slideNumber = 2,
+                    notes = "Secret roadmap target",
+                    elements = listOf(
+                        SlideElement.TextShape(
+                            xRatio = 0.1f,
+                            yRatio = 0.2f,
+                            wRatio = 0.8f,
+                            hRatio = 0.3f,
+                            paragraphs = listOf(SlideParagraph(spans = listOf(RichTextSpan("Second Slide Finale"))))
+                        )
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = false, dynamicColor = false) {
+                PresentationDocumentView(
+                    document = doc,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Hidden Slide").assertIsDisplayed()
+        composeRule.onNodeWithText("First Slide Bullet").assertIsDisplayed()
+        composeRule.onNodeWithText("Slide Revenue").assertIsDisplayed()
+
+        // Search slides & notes for slide 2's speaker note and jump to it
+        composeRule.onNodeWithContentDescription("Search slides").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Search slides & notes…").performTextInput("roadmap")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("1/1").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Next slide match").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Slide 2 of 2").assertIsDisplayed()
+        composeRule.onNodeWithText("Second Slide Finale").assertIsDisplayed()
+
+        // Open Slide Overview and jump back to slide 1
+        composeRule.onNodeWithContentDescription("Slide overview").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Slide Overview (2)").assertIsDisplayed()
+        composeRule.onNodeWithText("Hidden").assertIsDisplayed()
+        composeRule.onAllNodesWithText("First Slide Bullet").onLast().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Slide 1 of 2").assertIsDisplayed()
     }
 }

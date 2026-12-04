@@ -1,9 +1,11 @@
 package com.example.uniview.parser.ooxml
 
+import com.example.uniview.model.ChartSeries
 import com.example.uniview.model.CorruptedDocumentException
 import com.example.uniview.model.DocFontFamily
 import com.example.uniview.model.PasswordProtectedDocumentException
 import com.example.uniview.model.RichTextSpan
+import com.example.uniview.model.SheetChart
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
@@ -148,13 +150,19 @@ internal object OoxmlXmlUtils {
         return result
     }
 
+    private val xmlFactoryThreadLocal: ThreadLocal<DocumentBuilderFactory> = ThreadLocal.withInitial {
+        DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        }
+    }
+
     fun parseXml(bytes: ByteArray): Document {
         return try {
-            val factory = DocumentBuilderFactory.newInstance().apply {
+            val factory = xmlFactoryThreadLocal.get() ?: DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = true
-                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
             }
             factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
         } catch (e: Exception) {
@@ -600,6 +608,109 @@ internal object OoxmlXmlUtils {
             "lightgray", "lightGray" -> 0xFFE5E7EB.toInt()
             else -> null
         }
+    }
+
+    fun parseDrawingChartXml(
+        bytes: ByteArray,
+        themeMap: Map<String, Int> = emptyMap(),
+        clrMap: Map<String, String> = DEFAULT_CLR_MAP
+    ): SheetChart? {
+        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return null
+        val root = doc.documentElement
+        val plotArea = findElementsByLocalName(root, "plotArea").firstOrNull() ?: return null
+
+        val chartNode = directChildrenUnwrapped(plotArea).firstOrNull { el ->
+            val n = el.localName ?: el.nodeName.substringAfter(':')
+            n.endsWith("Chart", ignoreCase = true)
+        } ?: return null
+
+        val rawType = (chartNode.localName ?: chartNode.nodeName.substringAfter(':'))
+            .removeSuffix("3DChart")
+            .removeSuffix("Chart")
+            .lowercase()
+            .ifBlank { "bar" }
+
+        val titleEl = findFirstChildLocal(findElementsByLocalName(root, "chart").firstOrNull() ?: root, "title")
+        val titleText = titleEl?.let { t ->
+            findElementsByLocalName(t, "t").joinToString("") { it.textContent.orEmpty() }.trim()
+        }?.takeIf { it.isNotBlank() } ?: "Chart"
+
+        val paletteFallback = listOf(
+            0xFF2563EB.toInt(),
+            0xFF16A34A.toInt(),
+            0xFFD97706.toInt(),
+            0xFFDC2626.toInt(),
+            0xFF7C3AED.toInt(),
+            0xFF0891B2.toInt()
+        )
+
+        val serEls = findElementsByLocalName(chartNode, "ser")
+        if (serEls.isEmpty()) return null
+
+        val series = serEls.mapIndexedNotNull { idx, serEl ->
+            val txEl = findFirstChildLocal(serEl, "tx")
+            val serName = txEl?.let { tx ->
+                findElementsByLocalName(tx, "v").firstOrNull()?.textContent?.trim()
+                    ?: findElementsByLocalName(tx, "t").joinToString("") { it.textContent.orEmpty() }.trim()
+            }?.takeIf { it.isNotBlank() } ?: "Series ${idx + 1}"
+
+            val catEl = findFirstChildLocal(serEl, "cat") ?: findFirstChildLocal(serEl, "xVal")
+            val categories = catEl?.let { cat ->
+                val ptMap = mutableMapOf<Int, String>()
+                for (pt in findElementsByLocalName(cat, "pt")) {
+                    val pIdx = pt.getAttribute("idx").toIntOrNull() ?: ptMap.size
+                    val v = findFirstChildLocal(pt, "v")?.textContent?.trim().orEmpty()
+                    if (v.isNotEmpty()) ptMap[pIdx] = v
+                }
+                if (ptMap.isNotEmpty()) {
+                    val maxI = ptMap.keys.maxOrNull() ?: 0
+                    (0..maxI).map { ptMap[it] ?: "${it + 1}" }
+                } else {
+                    findElementsByLocalName(cat, "v").mapNotNull { it.textContent?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                }
+            }.orEmpty()
+
+            val valEl = findFirstChildLocal(serEl, "val") ?: findFirstChildLocal(serEl, "yVal")
+            val values = valEl?.let { vEl ->
+                val ptMap = mutableMapOf<Int, Double>()
+                for (pt in findElementsByLocalName(vEl, "pt")) {
+                    val pIdx = pt.getAttribute("idx").toIntOrNull() ?: ptMap.size
+                    val num = findFirstChildLocal(pt, "v")?.textContent?.trim()?.toDoubleOrNull()
+                    if (num != null && !num.isNaN() && !num.isInfinite()) ptMap[pIdx] = num
+                }
+                if (ptMap.isNotEmpty()) {
+                    val maxI = ptMap.keys.maxOrNull() ?: 0
+                    (0..maxI).map { ptMap[it] ?: 0.0 }
+                } else {
+                    findElementsByLocalName(vEl, "v").mapNotNull { it.textContent?.trim()?.toDoubleOrNull() }
+                }
+            }.orEmpty()
+
+            if (values.isEmpty()) return@mapIndexedNotNull null
+            val serColor = findFirstChildLocal(serEl, "spPr")
+                ?.let { findFirstChildLocal(it, "solidFill") }
+                ?.let { extractColorContainer(it, themeMap, clrMap) }
+                ?: paletteFallback[idx % paletteFallback.size]
+
+            val finalCategories = if (categories.size >= values.size) {
+                categories.take(values.size)
+            } else {
+                List(values.size) { cIdx -> categories.getOrElse(cIdx) { "${cIdx + 1}" } }
+            }
+            ChartSeries(
+                name = serName,
+                categories = finalCategories,
+                values = values,
+                colorArgb = serColor
+            )
+        }
+
+        if (series.isEmpty()) return null
+        return SheetChart(
+            title = titleText,
+            chartType = rawType,
+            series = series
+        )
     }
 
     // endregion

@@ -29,6 +29,7 @@ import com.example.uniview.parser.ooxml.OoxmlXmlUtils.findFirstChildLocal
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.mergeAdjacentSpans
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseClrMap
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseClrMapOverride
+import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseDrawingChartXml
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseRelationships
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseThemeColorMapFromDoc
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseXml
@@ -57,7 +58,10 @@ internal object PptxParser {
         val strike: Boolean? = null,
         val fontSizePt: Float? = null,
         val textColorArgb: Int? = null,
-        val fontFamily: DocFontFamily? = null
+        val fontFamily: DocFontFamily? = null,
+        val superscript: Boolean? = null,
+        val subscript: Boolean? = null,
+        val isHyperlink: Boolean = false
     ) {
         fun merge(over: PptxRunDefaults): PptxRunDefaults = PptxRunDefaults(
             bold = over.bold ?: bold,
@@ -66,7 +70,10 @@ internal object PptxParser {
             strike = over.strike ?: strike,
             fontSizePt = over.fontSizePt ?: fontSizePt,
             textColorArgb = over.textColorArgb ?: textColorArgb,
-            fontFamily = over.fontFamily ?: fontFamily
+            fontFamily = over.fontFamily ?: fontFamily,
+            superscript = over.superscript ?: superscript,
+            subscript = over.subscript ?: subscript,
+            isHyperlink = over.isHyperlink || isHyperlink
         )
     }
 
@@ -75,6 +82,11 @@ internal object PptxParser {
         val isBullet: Boolean? = null,
         val bulletChar: String? = null,
         val isAutoNum: Boolean = false,
+        val autoNumType: String? = null,
+        val bulletColorArgb: Int? = null,
+        val lineSpacingMultiplier: Float? = null,
+        val spacingBeforePt: Float? = null,
+        val spacingAfterPt: Float? = null,
         val defRPr: PptxRunDefaults = PptxRunDefaults()
     ) {
         fun merge(over: PptxParaStyle): PptxParaStyle = PptxParaStyle(
@@ -82,6 +94,11 @@ internal object PptxParser {
             isBullet = over.isBullet ?: isBullet,
             bulletChar = over.bulletChar ?: bulletChar,
             isAutoNum = over.isAutoNum || isAutoNum,
+            autoNumType = over.autoNumType ?: autoNumType,
+            bulletColorArgb = over.bulletColorArgb ?: bulletColorArgb,
+            lineSpacingMultiplier = over.lineSpacingMultiplier ?: lineSpacingMultiplier,
+            spacingBeforePt = over.spacingBeforePt ?: spacingBeforePt,
+            spacingAfterPt = over.spacingAfterPt ?: spacingAfterPt,
             defRPr = defRPr.merge(over.defRPr)
         )
     }
@@ -92,7 +109,8 @@ internal object PptxParser {
         val paddingRightPt: Float = 4f,
         val paddingTopPt: Float = 3f,
         val paddingBottomPt: Float = 3f,
-        val fontScale: Float = 1f
+        val fontScale: Float = 1f,
+        val lnSpcReduction: Float = 0f
     )
 
     private class PptxPlaceholderTemplate(
@@ -206,17 +224,31 @@ internal object PptxParser {
             val rId = el.attributeLocalOrNs("id")
             rId?.let { presRels[it] }
         }.ifEmpty {
-            entries.keys
+            entries.keys.asSequence()
                 .filter { it.startsWith("ppt/slides/slide") && it.endsWith(".xml") }
                 .sortedBy { extractTrailingNumber(it) }
-        }
-
-        if (slidePaths.isEmpty()) {
-            throw CorruptedDocumentException("No slides found in PPTX presentation.")
+                .toList()
         }
 
         val masterCache = mutableMapOf<String, PptxMasterInfo>()
         val layoutCache = mutableMapOf<String, PptxLayoutInfo?>()
+
+        if (slidePaths.isEmpty()) {
+            val templateSlides = buildTemplateLayoutPreviewSlides(
+                entries = entries,
+                defaultThemeInfo = defaultThemeInfo,
+                masterCache = masterCache,
+                layoutCache = layoutCache,
+                slideCx = slideCx,
+                slideCy = slideCy,
+                slideWidthPt = slideWidthPt,
+                slideHeightPt = slideHeightPt
+            )
+            if (templateSlides.isEmpty()) {
+                throw CorruptedDocumentException("No slides found in PPTX presentation.")
+            }
+            return RenderedDocument.Presentation(slides = templateSlides)
+        }
 
         val slides = slidePaths.mapIndexedNotNull { idx, slidePath ->
             val slideBytes = entries[slidePath] ?: return@mapIndexedNotNull null
@@ -261,7 +293,153 @@ internal object PptxParser {
             )
         }
 
+        if (slides.isEmpty()) {
+            throw CorruptedDocumentException("No slides found in PPTX presentation.")
+        }
+
         return RenderedDocument.Presentation(slides = slides)
+    }
+
+    private fun buildTemplateLayoutPreviewSlides(
+        entries: Map<String, ByteArray>,
+        defaultThemeInfo: PptxThemeInfo,
+        masterCache: MutableMap<String, PptxMasterInfo>,
+        layoutCache: MutableMap<String, PptxLayoutInfo?>,
+        slideCx: Long,
+        slideCy: Long,
+        slideWidthPt: Float,
+        slideHeightPt: Float
+    ): List<SlideData> {
+        val layoutPaths = entries.keys
+            .filter { it.startsWith("ppt/slideLayouts/slideLayout") && it.endsWith(".xml") }
+            .sortedBy { extractTrailingNumber(it) }
+
+        if (layoutPaths.isNotEmpty()) {
+            return layoutPaths.mapIndexedNotNull { idx, layoutPath ->
+                val layoutInfo = layoutCache.getOrPut(layoutPath) {
+                    loadPptxLayout(layoutPath, entries, defaultThemeInfo, masterCache, slideCx, slideCy)
+                } ?: return@mapIndexedNotNull null
+                val layoutDoc = entries[layoutPath]?.let { runCatching { parseXml(it) }.getOrNull() }
+                val layoutName = layoutDoc?.documentElement?.let { findFirstChildLocal(it, "cSld") }
+                    ?.getAttribute("name")?.takeIf { it.isNotBlank() }
+                    ?: "Layout ${idx + 1}"
+                val elements = mutableListOf<SlideElement>()
+                if (layoutInfo.showMasterSp) {
+                    layoutInfo.master?.staticElements?.let(elements::addAll)
+                }
+                elements.addAll(layoutInfo.staticElements)
+
+                val spTree = layoutDoc?.documentElement?.let { findElementsByLocalName(it, "spTree").firstOrNull() }
+                if (spTree != null) {
+                    val layoutDir = layoutPath.substringBeforeLast('/', "ppt/slideLayouts")
+                    val layoutFile = layoutPath.substringAfterLast('/')
+                    val layoutRels = entries["$layoutDir/_rels/$layoutFile.rels"]
+                        ?.let { parseRelationships(it, baseDir = layoutDir) }
+                        .orEmpty()
+                    val defaultTextColor = ensureContrastingTextColor(
+                        resolveSchemeColor("tx1", layoutInfo.themeInfo.colorMap, layoutInfo.clrMap),
+                        layoutInfo.backgroundFill?.solidColorArgb
+                    )
+                    for (sp in directChildrenUnwrapped(spTree).filter {
+                        (it.localName ?: it.nodeName.substringAfter(':')) == "sp"
+                    }) {
+                        val phEl = findFirstChildLocal(sp, "nvSpPr")
+                            ?.let { findFirstChildLocal(it, "nvPr") }
+                            ?.let { findFirstChildLocal(it, "ph") }
+                            ?: continue
+                        val parsed = parsePptxSpElement(
+                            spEl = sp,
+                            rels = layoutRels,
+                            entries = entries,
+                            themeInfo = layoutInfo.themeInfo,
+                            clrMap = layoutInfo.clrMap,
+                            layoutInfo = layoutInfo,
+                            slideCx = slideCx,
+                            slideCy = slideCy,
+                            transform = CoordTransform(),
+                            defaultTextColor = defaultTextColor,
+                            timingMap = emptyMap(),
+                            slideNumber = idx + 1
+                        )
+                        if (parsed != null && parsed.paragraphs.isNotEmpty()) {
+                            elements.add(parsed)
+                        } else {
+                            val spPr = findFirstChildLocal(sp, "spPr")
+                            val bounds = spPr?.let { extractXfrmBounds(it, slideCx, slideCy, CoordTransform()) }
+                            if (bounds != null) {
+                                val phType = phEl.getAttribute("type").ifBlank { "body" }
+                                val label = when (phType) {
+                                    "title", "ctrTitle" -> "Title Placeholder"
+                                    "subTitle" -> "Subtitle Placeholder"
+                                    "dt" -> "Date"
+                                    "ftr" -> "Footer"
+                                    "sldNum" -> "${idx + 1}"
+                                    else -> "Content Placeholder"
+                                }
+                                elements.add(
+                                    SlideElement.TextShape(
+                                        xRatio = bounds[0],
+                                        yRatio = bounds[1],
+                                        wRatio = bounds[2],
+                                        hRatio = bounds[3],
+                                        borderColorArgb = (defaultTextColor ?: 0xFF64748B.toInt()) and 0x00FFFFFF or (0x55 shl 24),
+                                        isDashed = true,
+                                        paragraphs = listOf(
+                                            SlideParagraph(
+                                                spans = listOf(
+                                                    RichTextSpan(
+                                                        text = label,
+                                                        italic = true,
+                                                        fontSizeSp = if (phType.contains("title", true)) 22f else 13f,
+                                                        textColorArgb = defaultTextColor
+                                                    )
+                                                ),
+                                                align = if (phType == "ctrTitle") DocTextAlign.CENTER else DocTextAlign.START
+                                            )
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                SlideData(
+                    slideNumber = idx + 1,
+                    widthPt = slideWidthPt,
+                    heightPt = slideHeightPt,
+                    backgroundColorArgb = layoutInfo.backgroundFill?.solidColorArgb,
+                    defaultTextColorArgb = ensureContrastingTextColor(
+                        resolveSchemeColor("tx1", layoutInfo.themeInfo.colorMap, layoutInfo.clrMap),
+                        layoutInfo.backgroundFill?.solidColorArgb
+                    ),
+                    elements = elements,
+                    notes = "Template Layout: $layoutName",
+                    backgroundFill = layoutInfo.backgroundFill
+                )
+            }
+        }
+
+        val masterPaths = entries.keys
+            .filter { it.startsWith("ppt/slideMasters/slideMaster") && it.endsWith(".xml") }
+            .sortedBy { extractTrailingNumber(it) }
+        return masterPaths.mapIndexedNotNull { idx, masterPath ->
+            val master = loadPptxMaster(masterPath, entries, defaultThemeInfo, masterCache, slideCx, slideCy)
+                ?: return@mapIndexedNotNull null
+            SlideData(
+                slideNumber = idx + 1,
+                widthPt = slideWidthPt,
+                heightPt = slideHeightPt,
+                backgroundColorArgb = master.backgroundFill?.solidColorArgb,
+                defaultTextColorArgb = ensureContrastingTextColor(
+                    resolveSchemeColor("tx1", master.themeInfo.colorMap, master.clrMap),
+                    master.backgroundFill?.solidColorArgb
+                ),
+                elements = master.staticElements,
+                notes = "Template Master ${idx + 1}",
+                backgroundFill = master.backgroundFill
+            )
+        }
     }
 
     private fun parseThemeInfo(bytes: ByteArray): PptxThemeInfo {
@@ -514,7 +692,9 @@ internal object PptxParser {
     }
 
     private fun parseSlideTransition(root: Element): Pair<SlideTransitionType, Int> {
-        val transitionEl = findFirstChildLocal(root, "transition")
+        val transitionEl = directChildrenUnwrapped(root).firstOrNull {
+            (it.localName ?: it.nodeName.substringAfter(':')) == "transition"
+        } ?: findFirstChildLocal(root, "transition")
             ?: return SlideTransitionType.NONE to 450
 
         val explicitDur = transitionEl.attributeLocalOrNs("dur")?.toIntOrNull()?.coerceIn(120, 2000)
@@ -530,7 +710,8 @@ internal object PptxParser {
             (it.localName ?: it.nodeName.substringAfter(':')).lowercase()
         }
         val type = when {
-            childNames.any { it == "fade" || it == "dissolve" } -> SlideTransitionType.FADE
+            // PowerPoint Morph (<p159:morph>) degrades gracefully to smooth crossfade.
+            childNames.any { it == "fade" || it == "dissolve" || it == "morph" } -> SlideTransitionType.FADE
             childNames.any { it == "push" } -> SlideTransitionType.PUSH
             childNames.any { it == "wipe" || it == "blinds" || it == "strips" } -> SlideTransitionType.WIPE
             childNames.any { it == "split" } -> SlideTransitionType.SPLIT
@@ -543,7 +724,9 @@ internal object PptxParser {
     }
 
     private fun parseSlideTiming(root: Element): Map<String, Pair<Int, SlideAnimationEffect>> {
-        val timingEl = findFirstChildLocal(root, "timing") ?: return emptyMap()
+        val timingEl = directChildrenUnwrapped(root).firstOrNull {
+            (it.localName ?: it.nodeName.substringAfter(':')) == "timing"
+        } ?: findFirstChildLocal(root, "timing") ?: return emptyMap()
         val result = linkedMapOf<String, Pair<Int, SlideAnimationEffect>>()
         var nextStep = 1
 
@@ -634,6 +817,7 @@ internal object PptxParser {
         val defaultTextColor = ensureContrastingTextColor(rawTx1, slideBg)
         val (transitionType, transitionDurationMs) = parseSlideTransition(root)
         val timingMap = parseSlideTiming(root)
+        val isHidden = root.getAttribute("show").let { it == "0" || it.equals("false", true) }
 
         val elements = mutableListOf<SlideElement>()
         val showMasterSp = root.getAttribute("showMasterSp").let { it.isBlank() || it == "1" || it.equals("true", true) }
@@ -658,6 +842,7 @@ internal object PptxParser {
                 transform = CoordTransform(),
                 defaultTextColor = defaultTextColor,
                 timingMap = timingMap,
+                slideNumber = slideNumber,
                 outElements = elements
             )
         }
@@ -672,7 +857,8 @@ internal object PptxParser {
             notes = notes?.takeIf { it.isNotBlank() },
             backgroundFill = slideBgFill,
             transitionType = transitionType,
-            transitionDurationMs = transitionDurationMs
+            transitionDurationMs = transitionDurationMs,
+            isHidden = isHidden
         )
     }
 
@@ -688,6 +874,7 @@ internal object PptxParser {
         transform: CoordTransform,
         defaultTextColor: Int?,
         timingMap: Map<String, Pair<Int, SlideAnimationEffect>>,
+        slideNumber: Int?,
         outElements: MutableList<SlideElement>
     ) {
         val themeMap = themeInfo.colorMap
@@ -708,6 +895,7 @@ internal object PptxParser {
                         transform = nextTransform,
                         defaultTextColor = defaultTextColor,
                         timingMap = timingMap,
+                        slideNumber = slideNumber,
                         outElements = outElements
                     )
                 }
@@ -723,7 +911,8 @@ internal object PptxParser {
                         slideCy = slideCy,
                         transform = transform,
                         defaultTextColor = defaultTextColor,
-                        timingMap = timingMap
+                        timingMap = timingMap,
+                        slideNumber = slideNumber
                     )?.let(outElements::add)
                 }
                 "cxnSp" -> {
@@ -739,9 +928,12 @@ internal object PptxParser {
                     val anim = spId?.let { timingMap[it] }
                     val xfrmInfo = findFirstChildLocal(child, "xfrm")
                         ?.let { extractDirectXfrmInfo(it, slideCx, slideCy, transform) }
+
+                    var emittedFrameElement = false
                     for (tbl in findElementsByLocalName(child, "tbl")) {
                         val (rows, colWidthsPt) = parseDrawingTable(tbl, themeInfo, clrMap)
                         if (rows.isNotEmpty()) {
+                            emittedFrameElement = true
                             outElements.add(
                                 SlideElement.TableElement(
                                     xRatio = xfrmInfo?.bounds?.getOrNull(0),
@@ -760,9 +952,104 @@ internal object PptxParser {
                             )
                         }
                     }
+
+                    if (!emittedFrameElement) {
+                        val chartRef = findElementsByLocalName(child, "chart").firstOrNull()
+                        val chartRelId = chartRef?.attributeLocalOrNs("id")
+                        val chartBytes = chartRelId?.let { slideRels[it] }?.let { entries[it] }
+                        val parsedChart = chartBytes?.let { parseDrawingChartXml(it, themeMap, clrMap) }
+                        if (parsedChart != null) {
+                            emittedFrameElement = true
+                            outElements.add(
+                                SlideElement.ChartElement(
+                                    xRatio = xfrmInfo?.bounds?.getOrNull(0),
+                                    yRatio = xfrmInfo?.bounds?.getOrNull(1),
+                                    wRatio = xfrmInfo?.bounds?.getOrNull(2),
+                                    hRatio = xfrmInfo?.bounds?.getOrNull(3),
+                                    chart = parsedChart,
+                                    spId = spId,
+                                    rotationDeg = xfrmInfo?.rotationDeg ?: 0f,
+                                    flipH = xfrmInfo?.flipH ?: false,
+                                    flipV = xfrmInfo?.flipV ?: false,
+                                    animationStep = anim?.first,
+                                    animationEffect = anim?.second ?: SlideAnimationEffect.NONE
+                                )
+                            )
+                        }
+                    }
+
+                    if (!emittedFrameElement) {
+                        val dgmRel = findElementsByLocalName(child, "relIds").firstOrNull()
+                        val dmPath = dgmRel?.attributeLocalOrNs("dm")?.let { slideRels[it] }
+                        if (dmPath != null) {
+                            extractSmartArtFallback(
+                                dmPath = dmPath,
+                                entries = entries,
+                                xfrmInfo = xfrmInfo,
+                                spId = spId,
+                                anim = anim,
+                                defaultTextColor = defaultTextColor,
+                                outElements = outElements
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun extractSmartArtFallback(
+        dmPath: String,
+        entries: Map<String, ByteArray>,
+        xfrmInfo: XfrmInfo?,
+        spId: String?,
+        anim: Pair<Int, SlideAnimationEffect>?,
+        defaultTextColor: Int?,
+        outElements: MutableList<SlideElement>
+    ) {
+        val dataBytes = entries[dmPath] ?: return
+        val doc = runCatching { parseXml(dataBytes) }.getOrNull() ?: return
+        val items = findElementsByLocalName(doc.documentElement, "pt")
+            .mapNotNull { pt ->
+                val txt = findElementsByLocalName(pt, "t")
+                    .joinToString(" ") { it.textContent.orEmpty().trim() }
+                    .trim()
+                txt.takeIf { it.isNotEmpty() }
+            }
+            .distinct()
+        if (items.isEmpty()) return
+
+        val paragraphs = items.map { label ->
+            SlideParagraph(
+                spans = listOf(
+                    RichTextSpan(
+                        text = label,
+                        fontSizeSp = 13f,
+                        textColorArgb = defaultTextColor
+                    )
+                ),
+                isBullet = true,
+                bulletChar = "▸"
+            )
+        }
+        outElements.add(
+            SlideElement.TextShape(
+                xRatio = xfrmInfo?.bounds?.getOrNull(0),
+                yRatio = xfrmInfo?.bounds?.getOrNull(1),
+                wRatio = xfrmInfo?.bounds?.getOrNull(2),
+                hRatio = xfrmInfo?.bounds?.getOrNull(3),
+                backgroundColorArgb = 0x142563EB,
+                borderColorArgb = 0x552563EB,
+                cornerRadiusDp = 8f,
+                paragraphs = paragraphs,
+                spId = spId,
+                rotationDeg = xfrmInfo?.rotationDeg ?: 0f,
+                flipH = xfrmInfo?.flipH ?: false,
+                flipV = xfrmInfo?.flipV ?: false,
+                animationStep = anim?.first,
+                animationEffect = anim?.second ?: SlideAnimationEffect.NONE
+            )
+        )
     }
 
     private fun extractShapeId(el: Element, nvContainerName: String): String? {
@@ -783,7 +1070,8 @@ internal object PptxParser {
         slideCy: Long,
         transform: CoordTransform,
         defaultTextColor: Int?,
-        timingMap: Map<String, Pair<Int, SlideAnimationEffect>>
+        timingMap: Map<String, Pair<Int, SlideAnimationEffect>>,
+        slideNumber: Int? = null
     ): SlideElement.TextShape? {
         val themeMap = themeInfo.colorMap
         val spId = extractShapeId(spEl, "nvSpPr")
@@ -832,9 +1120,10 @@ internal object PptxParser {
         val borderInfo = spPr?.let { extractBorderInfo(it, shapeStyle, themeMap, clrMap) }
         val borderColor = borderInfo?.first ?: layoutTpl?.borderColorArgb ?: masterTpl?.borderColorArgb
         val borderWidthDp = borderInfo?.second ?: 1f
+        val isDashed = borderInfo?.third ?: false
 
         val prstGeom = spPr?.let { findFirstChildLocal(it, "prstGeom") }?.getAttribute("prst").orEmpty()
-        val customSvgPathData = spPr?.let { parseCustomGeometryPath(it) }
+        val customSvgPathData = spPr?.let { parseCustomGeometryPath(it) } ?: presetGeomToSvgPath(prstGeom)
         val isOval = prstGeom.equals("ellipse", ignoreCase = true)
         val cornerRadiusDp = when {
             prstGeom.equals("roundRect", ignoreCase = true) -> 10f
@@ -904,7 +1193,8 @@ internal object PptxParser {
                         textColorArgb = defaultRunColor,
                         fontFamily = defaultFontFamily
                     ),
-                    fontScaleMultiplier = bodyProps.fontScale
+                    fontScaleMultiplier = bodyProps.fontScale,
+                    slideNumber = slideNumber
                 )
                 val combined = spans.joinToString("") { it.text }
                 if (combined.isBlank()) continue
@@ -918,7 +1208,7 @@ internal object PptxParser {
                     effectivePara.isAutoNum -> {
                         val next = (autoNumCounters[level] ?: 0) + 1
                         autoNumCounters[level] = next
-                        "$next."
+                        formatAutoNumMarker(next, effectivePara.autoNumType)
                     }
                     else -> effectivePara.bulletChar ?: "•"
                 }
@@ -926,13 +1216,19 @@ internal object PptxParser {
                 val align = effectivePara.align
                     ?: if (phType == "ctrTitle") DocTextAlign.CENTER else DocTextAlign.START
 
+                val baseLineMult = effectivePara.lineSpacingMultiplier ?: 1.12f
+                val effectiveLineMult = (baseLineMult * (1f - bodyProps.lnSpcReduction)).coerceIn(0.85f, 2.5f)
                 paragraphs.add(
                     SlideParagraph(
                         spans = spans,
                         align = align,
                         indentLevel = level.coerceIn(0, 5),
                         isBullet = isBullet,
-                        bulletChar = bulletChar
+                        bulletChar = bulletChar,
+                        lineSpacingMultiplier = effectiveLineMult,
+                        spacingBeforePt = effectivePara.spacingBeforePt ?: 0f,
+                        spacingAfterPt = effectivePara.spacingAfterPt ?: 0f,
+                        bulletColorArgb = effectivePara.bulletColorArgb
                     )
                 )
             }
@@ -963,8 +1259,56 @@ internal object PptxParser {
             fillStyle = shapeFillStyle,
             customSvgPathData = customSvgPathData,
             animationStep = anim?.first,
-            animationEffect = anim?.second ?: SlideAnimationEffect.NONE
+            animationEffect = anim?.second ?: SlideAnimationEffect.NONE,
+            isDashed = isDashed
         )
+    }
+
+    private fun formatAutoNumMarker(index: Int, schemeType: String?): String {
+        val type = schemeType?.lowercase().orEmpty()
+        return when {
+            type.startsWith("alphalc") -> "${('a' + ((index - 1) % 26))}."
+            type.startsWith("alphauc") -> "${('A' + ((index - 1) % 26))}."
+            type.startsWith("romanlc") -> "${toRomanNumeral(index).lowercase()}."
+            type.startsWith("romanuc") -> "${toRomanNumeral(index)}."
+            else -> "$index."
+        }
+    }
+
+    private fun toRomanNumeral(num: Int): String {
+        val n = num.coerceIn(1, 3999)
+        val values = intArrayOf(1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1)
+        val symbols = arrayOf("M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I")
+        val sb = StringBuilder()
+        var rem = n
+        for (i in values.indices) {
+            while (rem >= values[i]) {
+                rem -= values[i]
+                sb.append(symbols[i])
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun presetGeomToSvgPath(prst: String): String? {
+        return when (prst.lowercase()) {
+            "triangle" -> "M 500 0 L 1000 1000 L 0 1000 Z"
+            "rttriangle" -> "M 0 0 L 1000 1000 L 0 1000 Z"
+            "diamond" -> "M 500 0 L 1000 500 L 500 1000 L 0 500 Z"
+            "pentagon", "homeplate" -> "M 0 0 L 750 0 L 1000 500 L 750 1000 L 0 1000 Z"
+            "chevron" -> "M 0 0 L 750 0 L 1000 500 L 750 1000 L 0 1000 L 250 500 Z"
+            "rightarrow" -> "M 0 250 L 650 250 L 650 0 L 1000 500 L 650 1000 L 650 750 L 0 750 Z"
+            "leftarrow" -> "M 1000 250 L 350 250 L 350 0 L 0 500 L 350 1000 L 350 750 L 1000 750 Z"
+            "uparrow" -> "M 250 1000 L 250 350 L 0 350 L 500 0 L 1000 350 L 750 350 L 750 1000 Z"
+            "downarrow" -> "M 250 0 L 250 650 L 0 650 L 500 1000 L 1000 650 L 750 650 L 750 0 Z"
+            "parallelogram" -> "M 200 0 L 1000 0 L 800 1000 L 0 1000 Z"
+            "trapezoid" -> "M 200 0 L 800 0 L 1000 1000 L 0 1000 Z"
+            "hexagon" -> "M 250 0 L 750 0 L 1000 500 L 750 1000 L 250 1000 L 0 500 Z"
+            "octagon" -> "M 290 0 L 710 0 L 1000 290 L 1000 710 L 710 1000 L 290 1000 L 0 710 L 0 290 Z"
+            "plus" -> "M 350 0 L 650 0 L 650 350 L 1000 350 L 1000 650 L 650 650 L 650 1000 L 350 1000 L 350 650 L 0 650 L 0 350 L 350 350 Z"
+            "star5" -> "M 500 0 L 618 363 L 1000 363 L 691 588 L 809 951 L 500 726 L 191 951 L 309 588 L 0 363 L 382 363 Z"
+            else -> null
+        }
     }
 
     private fun parsePptxConnectorElement(
@@ -993,7 +1337,9 @@ internal object PptxParser {
             yRatio = bounds[1],
             wRatio = wRatio,
             hRatio = hRatio,
-            backgroundColorArgb = lineColor,
+            backgroundColorArgb = if (borderInfo.third) null else lineColor,
+            borderColorArgb = if (borderInfo.third) lineColor else null,
+            borderWidthDp = borderInfo.second,
             cornerRadiusDp = 0f,
             paddingLeftPt = 0f,
             paddingRightPt = 0f,
@@ -1005,7 +1351,8 @@ internal object PptxParser {
             flipH = xfrmInfo.flipH,
             flipV = xfrmInfo.flipV,
             animationStep = anim?.first,
-            animationEffect = anim?.second ?: SlideAnimationEffect.NONE
+            animationEffect = anim?.second ?: SlideAnimationEffect.NONE,
+            isDashed = borderInfo.third
         )
     }
 
@@ -1182,13 +1529,28 @@ internal object PptxParser {
         }
         val hasBuNone = findFirstChildLocal(pPr, "buNone") != null
         val buCharEl = findFirstChildLocal(pPr, "buChar")
-        val buAutoNum = findFirstChildLocal(pPr, "buAutoNum") != null
+        val buAutoNumEl = findFirstChildLocal(pPr, "buAutoNum")
+        val buAutoNum = buAutoNumEl != null
+        val autoNumType = buAutoNumEl?.getAttribute("type")?.takeIf { it.isNotBlank() }
         val isBullet = when {
             hasBuNone -> false
             buCharEl != null || buAutoNum -> true
             else -> null
         }
         val bulletChar = buCharEl?.getAttribute("char")?.takeIf { it.isNotBlank() }
+        val bulletColor = findFirstChildLocal(pPr, "buClr")
+            ?.let { extractColorContainer(it, themeInfo.colorMap, clrMap) }
+
+        val lnSpcPct = findFirstChildLocal(pPr, "lnSpc")
+            ?.let { findFirstChildLocal(it, "spcPct") }
+            ?.getAttribute("val")?.toFloatOrNull()?.div(100_000f)?.coerceIn(0.85f, 2.5f)
+        val spcBefPt = findFirstChildLocal(pPr, "spcBef")
+            ?.let { findFirstChildLocal(it, "spcPts") }
+            ?.getAttribute("val")?.toFloatOrNull()?.div(100f)?.coerceIn(0f, 48f)
+        val spcAftPt = findFirstChildLocal(pPr, "spcAft")
+            ?.let { findFirstChildLocal(it, "spcPts") }
+            ?.getAttribute("val")?.toFloatOrNull()?.div(100f)?.coerceIn(0f, 48f)
+
         val defRPr = findFirstChildLocal(pPr, "defRPr")?.let { parsePptxRPr(it, themeInfo, clrMap) }
             ?: PptxRunDefaults()
 
@@ -1197,6 +1559,11 @@ internal object PptxParser {
             isBullet = isBullet,
             bulletChar = bulletChar,
             isAutoNum = buAutoNum,
+            autoNumType = autoNumType,
+            bulletColorArgb = bulletColor,
+            lineSpacingMultiplier = lnSpcPct,
+            spacingBeforePt = spcBefPt,
+            spacingAfterPt = spcAftPt,
             defRPr = defRPr
         )
     }
@@ -1219,10 +1586,13 @@ internal object PptxParser {
             iAttr == "0" || iAttr.equals("false", true) -> false
             else -> null
         }
+        val hlinkEl = findFirstChildLocal(rPr, "hlinkClick")
+        val isHyperlink = hlinkEl != null
         val uAttr = rPr.getAttribute("u")
         val underline = when {
             uAttr.isNotEmpty() && uAttr != "none" -> true
             uAttr == "none" -> false
+            isHyperlink -> true
             else -> null
         }
         val strikeAttr = rPr.getAttribute("strike")
@@ -1231,8 +1601,12 @@ internal object PptxParser {
             strikeAttr == "noStrike" -> false
             else -> null
         }
-        val szPt = rPr.getAttribute("sz").toFloatOrNull()?.div(100f)?.coerceIn(7f, 72f)
+        val baseline = rPr.getAttribute("baseline").toIntOrNull()
+        val superscript = if (baseline != null && baseline > 0) true else null
+        val subscript = if (baseline != null && baseline < 0) true else null
+        val szPt = rPr.getAttribute("sz").toFloatOrNull()?.div(100f)?.coerceIn(5f, 96f)
         val color = findFirstChildLocal(rPr, "solidFill")?.let { extractDrawingSolidColor(it, themeMap, clrMap) }
+            ?: if (isHyperlink) resolveSchemeColor("hlink", themeMap, clrMap) ?: 0xFF1D4ED8.toInt() else null
         val rawLatin = findFirstChildLocal(rPr, "latin")?.getAttribute("typeface")?.takeIf { it.isNotBlank() }
         val resolvedFontName = when {
             rawLatin == null -> null
@@ -1247,7 +1621,10 @@ internal object PptxParser {
             strike = strike,
             fontSizePt = szPt,
             textColorArgb = color,
-            fontFamily = resolvedFontName?.let(::classifyFontFamily)
+            fontFamily = resolvedFontName?.let(::classifyFontFamily),
+            superscript = superscript,
+            subscript = subscript,
+            isHyperlink = isHyperlink
         )
     }
 
@@ -1264,13 +1641,16 @@ internal object PptxParser {
         val normAutofit = findFirstChildLocal(bodyPr, "normAutofit")
         val fontScale = normAutofit?.getAttribute("fontScale")?.toFloatOrNull()
             ?.div(100_000f)?.coerceIn(0.45f, 1.0f) ?: 1f
+        val lnSpcReduction = normAutofit?.getAttribute("lnSpcReduction")?.toFloatOrNull()
+            ?.div(100_000f)?.coerceIn(0f, 0.45f) ?: 0f
         return PptxBodyProps(
             verticalAlign = vAlign,
             paddingLeftPt = lIns,
             paddingRightPt = rIns,
             paddingTopPt = tIns,
             paddingBottomPt = bIns,
-            fontScale = fontScale
+            fontScale = fontScale,
+            lnSpcReduction = lnSpcReduction
         )
     }
 
@@ -1338,21 +1718,23 @@ internal object PptxParser {
         styleEl: Element?,
         themeMap: Map<String, Int>,
         clrMap: Map<String, String>
-    ): Pair<Int, Float>? {
+    ): Triple<Int, Float, Boolean>? {
         val ln = findFirstChildLocal(spPr, "ln")
         if (ln != null) {
             if (findFirstChildLocal(ln, "noFill") != null) return null
             val color = findFirstChildLocal(ln, "solidFill")
                 ?.let { extractDrawingSolidColor(it, themeMap, clrMap) }
+            val dashVal = findFirstChildLocal(ln, "prstDash")?.getAttribute("val").orEmpty()
+            val isDashed = dashVal.isNotEmpty() && !dashVal.equals("solid", true)
             if (color != null) {
                 val widthDp = ln.getAttribute("w").toFloatOrNull()?.div(12_700f)?.coerceIn(0.5f, 6f) ?: 1f
-                return color to widthDp
+                return Triple(color, widthDp, isDashed)
             }
         }
         val lnRef = styleEl?.let { findFirstChildLocal(it, "lnRef") }
         if (lnRef != null && lnRef.getAttribute("idx") != "0") {
             val color = extractColorContainer(lnRef, themeMap, clrMap)
-            if (color != null) return color to 1f
+            if (color != null) return Triple(color, 1f, false)
         }
         return null
     }
@@ -1449,7 +1831,8 @@ internal object PptxParser {
         themeInfo: PptxThemeInfo,
         clrMap: Map<String, String>,
         inheritedDefaults: PptxRunDefaults = PptxRunDefaults(),
-        fontScaleMultiplier: Float = 1f
+        fontScaleMultiplier: Float = 1f,
+        slideNumber: Int? = null
     ): List<RichTextSpan> {
         val themeMap = themeInfo.colorMap
         val spans = mutableListOf<RichTextSpan>()
@@ -1461,7 +1844,7 @@ internal object PptxParser {
                     val effective = inheritedDefaults.merge(inline)
                     val highlight = rPr?.let { findFirstChildLocal(it, "highlight") }
                         ?.let { extractColorContainer(it, themeMap, clrMap) }
-                    val szPt = effective.fontSizePt?.let { (it * fontScaleMultiplier).coerceIn(7f, 72f) }
+                    val szPt = effective.fontSizePt?.let { (it * fontScaleMultiplier).coerceIn(5f, 72f) }
                     val text = findFirstChildLocal(child, "t")?.textContent.orEmpty()
                     if (text.isNotEmpty()) {
                         spans.add(
@@ -1474,17 +1857,29 @@ internal object PptxParser {
                                 fontSizeSp = szPt,
                                 textColorArgb = effective.textColorArgb,
                                 highlightColorArgb = highlight,
-                                fontFamily = effective.fontFamily ?: DocFontFamily.DEFAULT
+                                fontFamily = effective.fontFamily ?: DocFontFamily.DEFAULT,
+                                superscript = effective.superscript == true,
+                                subscript = effective.subscript == true
                             )
                         )
                     }
                 }
                 "br" -> spans.add(RichTextSpan(text = "\n"))
                 "fld" -> {
+                    val fldType = child.getAttribute("type").lowercase()
                     val rPr = findFirstChildLocal(child, "rPr")
                     val inline = rPr?.let { parsePptxRPr(it, themeInfo, clrMap) } ?: PptxRunDefaults()
                     val effective = inheritedDefaults.merge(inline)
-                    val text = findFirstChildLocal(child, "t")?.textContent.orEmpty()
+                    val highlight = rPr?.let { findFirstChildLocal(it, "highlight") }
+                        ?.let { extractColorContainer(it, themeMap, clrMap) }
+                    val rawText = findFirstChildLocal(child, "t")?.textContent.orEmpty()
+                    val text = if (fldType == "slidenum" && slideNumber != null &&
+                        (rawText.isBlank() || rawText == "#" || rawText == "‹#›" || rawText == "<#>")
+                    ) {
+                        slideNumber.toString()
+                    } else {
+                        rawText
+                    }
                     if (text.isNotEmpty()) {
                         spans.add(
                             RichTextSpan(
@@ -1493,9 +1888,12 @@ internal object PptxParser {
                                 italic = effective.italic == true,
                                 underline = effective.underline == true,
                                 strikethrough = effective.strike == true,
-                                fontSizeSp = effective.fontSizePt?.let { (it * fontScaleMultiplier).coerceIn(7f, 72f) },
+                                fontSizeSp = effective.fontSizePt?.let { (it * fontScaleMultiplier).coerceIn(5f, 72f) },
                                 textColorArgb = effective.textColorArgb,
-                                fontFamily = effective.fontFamily ?: DocFontFamily.DEFAULT
+                                highlightColorArgb = highlight,
+                                fontFamily = effective.fontFamily ?: DocFontFamily.DEFAULT,
+                                superscript = effective.superscript == true,
+                                subscript = effective.subscript == true
                             )
                         )
                     }

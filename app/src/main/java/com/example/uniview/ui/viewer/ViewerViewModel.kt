@@ -6,7 +6,6 @@ import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.uniview.data.DocumentMetadataResolver
-import com.example.uniview.data.RecentDocumentsRepository
 import com.example.uniview.model.CorruptedDocumentException
 import com.example.uniview.model.DocumentDetails
 import com.example.uniview.model.DocumentFormat
@@ -44,8 +43,6 @@ sealed interface ViewerUiState {
 }
 
 class ViewerViewModel(application: Application) : AndroidViewModel(application) {
-
-    private val repository = RecentDocumentsRepository(application.applicationContext)
 
     private val _uiState = MutableStateFlow<ViewerUiState?>(null)
     val uiState: StateFlow<ViewerUiState?> = _uiState.asStateFlow()
@@ -126,19 +123,17 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
                     message = "This document format cannot be rendered."
                 )
             } catch (_: SecurityException) {
-                repository.removeDocument(document.uriString)
                 _uiState.value = ViewerUiState.Error(
                     document = document,
                     title = "Permission Revoked",
-                    message = "Read access to this file was revoked. It has been removed from Recent Files.",
+                    message = "Read access to this file is no longer available. You can reopen it or remove it from Recent Files.",
                     isPermissionOrMissing = true
                 )
             } catch (_: FileNotFoundException) {
-                repository.removeDocument(document.uriString)
                 _uiState.value = ViewerUiState.Error(
                     document = document,
                     title = "File Not Found",
-                    message = "This file was moved or deleted externally and was removed from Recent Files.",
+                    message = "This file could not be found at its original location.",
                     isPermissionOrMissing = true
                 )
             } catch (e: Exception) {

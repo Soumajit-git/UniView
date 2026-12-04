@@ -37,15 +37,19 @@ object DocumentLoader {
             val rendered = when (format) {
                 DocumentFormat.CSV -> CsvParser.parse(stream, delimiter = ',')
                 DocumentFormat.TSV -> CsvParser.parse(stream, delimiter = '\t')
-                DocumentFormat.DOCX, DocumentFormat.DOTX -> OoxmlParsers.parseDocx(stream)
-                DocumentFormat.XLSX, DocumentFormat.XLSM -> OoxmlParsers.parseXlsx(stream)
-                DocumentFormat.PPTX, DocumentFormat.PPSX -> OoxmlParsers.parsePptx(stream)
-                DocumentFormat.DOC -> LegacyOfficeParsers.parseDoc(stream)
-                DocumentFormat.XLS -> LegacyOfficeParsers.parseXls(stream)
-                DocumentFormat.PPT -> LegacyOfficeParsers.parsePpt(stream)
-                DocumentFormat.ODT -> OpenDocumentParsers.parseOdt(stream)
-                DocumentFormat.ODS -> OpenDocumentParsers.parseOds(stream)
-                DocumentFormat.ODP -> OpenDocumentParsers.parseOdp(stream)
+                DocumentFormat.DOCX, DocumentFormat.DOCM, DocumentFormat.DOTX, DocumentFormat.DOTM ->
+                    OoxmlParsers.parseDocx(stream)
+                DocumentFormat.XLSX, DocumentFormat.XLSM, DocumentFormat.XLTX, DocumentFormat.XLTM ->
+                    OoxmlParsers.parseXlsx(stream)
+                DocumentFormat.PPTX, DocumentFormat.PPTM, DocumentFormat.PPSX,
+                DocumentFormat.PPSM, DocumentFormat.POTX, DocumentFormat.POTM ->
+                    OoxmlParsers.parsePptx(stream)
+                DocumentFormat.DOC, DocumentFormat.DOT -> LegacyOfficeParsers.parseDoc(stream)
+                DocumentFormat.XLS, DocumentFormat.XLT -> LegacyOfficeParsers.parseXls(stream)
+                DocumentFormat.PPT, DocumentFormat.POT -> LegacyOfficeParsers.parsePpt(stream)
+                DocumentFormat.ODT, DocumentFormat.OTT -> OpenDocumentParsers.parseOdt(stream)
+                DocumentFormat.ODS, DocumentFormat.OTS -> OpenDocumentParsers.parseOds(stream)
+                DocumentFormat.ODP, DocumentFormat.OTP -> OpenDocumentParsers.parseOdp(stream)
                 DocumentFormat.RTF -> PlainTextAndMarkdownParsers.parseRtf(stream)
                 DocumentFormat.MD -> PlainTextAndMarkdownParsers.parseMarkdown(stream)
                 DocumentFormat.TXT -> PlainTextAndMarkdownParsers.parsePlainText(stream, PlainTextKind.PLAIN)

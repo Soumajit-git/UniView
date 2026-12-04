@@ -26,9 +26,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.collection.MutableLongSet
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -51,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.packInts
 import com.example.uniview.model.DocFontFamily
 import com.example.uniview.model.DocTableCell
 import com.example.uniview.model.DocTableRow
@@ -234,8 +237,11 @@ internal fun FillStyleBackground(
             .then(if (baseColor != Color.Transparent) Modifier.background(baseColor) else Modifier)
             .then(
                 if (fill.gradientStops.isNotEmpty()) {
-                    Modifier.drawBehind {
-                        buildFillBrush(fill, size)?.let { drawRect(brush = it) }
+                    Modifier.drawWithCache {
+                        val brush = buildFillBrush(fill, size)
+                        onDrawBehind {
+                            brush?.let { drawRect(brush = it) }
+                        }
                     }
                 } else {
                     Modifier
@@ -246,7 +252,8 @@ internal fun FillStyleBackground(
             Image(
                 bitmap = bgBitmap.asImageBitmap(),
                 contentDescription = null,
-                contentScale = ContentScale.Crop,
+                contentScale = if (fill.imageFitCenter) ContentScale.Fit else ContentScale.Crop,
+                alpha = fill.imageAlpha.coerceIn(0f, 1f),
                 modifier = Modifier.matchParentSize()
             )
         }
@@ -372,7 +379,7 @@ internal fun EmbeddedRichTableCard(
     }
 
     val positionedCells = remember(rows, hasAnyBorders) {
-        val occupied = mutableSetOf<Pair<Int, Int>>()
+        val occupied = MutableLongSet()
         val out = mutableListOf<PositionedTableCell>()
         val rowCount = rows.size
         rows.forEachIndexed { rowIdx, row ->
@@ -382,13 +389,13 @@ internal fun EmbeddedRichTableCard(
                 if (cell.verticalMergeContinue) {
                     colCursor += cSpan
                 } else {
-                    while (occupied.contains(rowIdx to colCursor)) {
+                    while (occupied.contains(packInts(rowIdx, colCursor))) {
                         colCursor++
                     }
                     val rSpan = cell.rowSpan.coerceIn(1, (rowCount - rowIdx).coerceAtLeast(1))
                     for (rOff in 0 until rSpan) {
                         for (cOff in 0 until cSpan) {
-                            occupied.add((rowIdx + rOff) to (colCursor + cOff))
+                            occupied.add(packInts(rowIdx + rOff, colCursor + cOff))
                         }
                     }
                     val cellBg = cell.backgroundColorArgb?.let { Color(it) }
@@ -431,7 +438,7 @@ internal fun EmbeddedRichTableCard(
         }
     }
     val totalDesired = desiredColWidths.sum().coerceAtLeast(1f)
-    val useWeightedFit = fitToContainerWidth || (maxCols <= 5 && totalDesired <= 520f)
+    val useWeightedFit = fitToContainerWidth || (maxCols <= 6 && totalDesired <= 620f)
 
     val outerModifier = if (hasAnyBorders) {
         modifier
@@ -514,8 +521,11 @@ internal fun EmbeddedRichTableCard(
                         cell.blocks.forEach { b ->
                             when (b) {
                                 is WordBlock.Paragraph -> {
+                                    val annotated = remember(b.spans, fontScale) {
+                                        buildRichAnnotatedString(b.spans, fontScale = fontScale)
+                                    }
                                     Text(
-                                        text = buildRichAnnotatedString(b.spans, fontScale = fontScale),
+                                        text = annotated,
                                         style = MaterialTheme.typography.bodySmall.copy(
                                             fontSize = baseFontSize,
                                             lineHeight = baseLineHeight
@@ -526,8 +536,11 @@ internal fun EmbeddedRichTableCard(
                                     )
                                 }
                                 is WordBlock.Heading -> {
+                                    val annotated = remember(b.spans, fontScale) {
+                                        buildRichAnnotatedString(b.spans, fontScale = fontScale)
+                                    }
                                     Text(
-                                        text = buildRichAnnotatedString(b.spans, fontScale = fontScale),
+                                        text = annotated,
                                         style = MaterialTheme.typography.labelLarge.copy(
                                             fontSize = baseFontSize,
                                             lineHeight = baseLineHeight
@@ -662,7 +675,8 @@ internal fun EmbeddedRichTableCard(
 
 internal fun buildRichAnnotatedString(
     spans: List<RichTextSpan>,
-    fontScale: Float = 1f
+    fontScale: Float = 1f,
+    minFontSizeSp: Float = 6f
 ): AnnotatedString {
     return buildAnnotatedString {
         spans.forEach { span ->
@@ -685,9 +699,9 @@ internal fun buildRichAnnotatedString(
             val resolvedFontSize = when {
                 span.superscript || span.subscript -> {
                     val base = (span.fontSizeSp ?: 15f) * fontScale
-                    (base * 0.72f).coerceIn(6f, 52f).sp
+                    (base * 0.72f).coerceIn(minFontSizeSp, 52f).sp
                 }
-                span.fontSizeSp != null -> (span.fontSizeSp * fontScale).coerceIn(6f, 72f).sp
+                span.fontSizeSp != null -> (span.fontSizeSp * fontScale).coerceIn(minFontSizeSp, 72f).sp
                 else -> TextUnit.Unspecified
             }
             val baselineShift = when {

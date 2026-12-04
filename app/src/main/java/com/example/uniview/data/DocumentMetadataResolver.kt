@@ -14,23 +14,131 @@ import com.example.uniview.model.RecentDocument
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 
 object DocumentMetadataResolver {
 
-    fun takePersistableReadPermission(context: Context, uri: Uri) {
-        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
+    private const val RECENT_CACHE_DIR = "recent_cache"
+    private const val MAX_RECENT_CACHE_FILES = 15
+
+    internal var persistUriPermissionAction: (Context, Uri) -> Unit = { ctx, targetUri ->
+        ctx.contentResolver.takePersistableUriPermission(
+            targetUri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        )
+    }
+
+    fun takePersistableReadPermission(context: Context, uri: Uri): Boolean {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return true
+        return try {
+            persistUriPermissionAction(context, uri)
+            true
         } catch (_: SecurityException) {
             // Some external content providers (e.g. third-party ACTION_VIEW intents) do not grant persistable permissions.
+            false
         } catch (_: UnsupportedOperationException) {
-            // Ignored when provider does not support persistable permissions.
+            // Provider does not support persistable permissions.
+            false
         } catch (_: IllegalArgumentException) {
-            // Ignored for invalid/non-persistable URIs.
+            // Non-persistable URI.
+            false
         }
+    }
+
+    suspend fun resolveAndPersistRecentDocument(
+        context: Context,
+        uri: Uri,
+        openedAtMillis: Long = System.currentTimeMillis()
+    ): RecentDocument? = withContext(Dispatchers.IO) {
+        val persisted = takePersistableReadPermission(context, uri)
+        val resolved = resolveRecentDocument(context, uri, openedAtMillis) ?: return@withContext null
+        if (!persisted && uri.scheme == ContentResolver.SCHEME_CONTENT) {
+            val cachedFile = cacheUriStream(context, uri, resolved.displayName)
+            if (cachedFile != null && cachedFile.exists() && cachedFile.canRead()) {
+                return@withContext resolved.copy(
+                    uriString = Uri.fromFile(cachedFile).toString(),
+                    sizeBytes = cachedFile.length().takeIf { it > 0L } ?: resolved.sizeBytes
+                )
+            }
+        }
+        resolved
+    }
+
+    private fun cacheUriStream(context: Context, uri: Uri, displayName: String): File? {
+        val cacheDir = File(context.filesDir, RECENT_CACHE_DIR).apply { mkdirs() }
+        val shaPrefix = sha256Prefix(uri.toString(), 12)
+        val sanitizedName = sanitizeFilename(displayName)
+        val targetFile = File(cacheDir, "${shaPrefix}_$sanitizedName")
+        val tempFile = File(cacheDir, ".tmp_${shaPrefix}_${System.nanoTime()}")
+
+        val copied = runCatching {
+            val input = context.contentResolver.openInputStream(uri) ?: return@runCatching false
+            input.use { inStream ->
+                tempFile.outputStream().use { outStream ->
+                    inStream.copyTo(outStream)
+                }
+            }
+            tempFile.length() > 0L
+        }.getOrDefault(false)
+
+        if (!copied) {
+            tempFile.delete()
+            return targetFile.takeIf { it.exists() && it.canRead() }
+        }
+
+        if (targetFile.exists()) {
+            targetFile.delete()
+        }
+        if (!tempFile.renameTo(targetFile)) {
+            runCatching {
+                tempFile.copyTo(targetFile, overwrite = true)
+            }
+            tempFile.delete()
+        }
+        if (!targetFile.exists()) return null
+
+        targetFile.setLastModified(System.currentTimeMillis())
+        pruneRecentCache(cacheDir)
+        return targetFile
+    }
+
+    private fun pruneRecentCache(cacheDir: File) {
+        val files = cacheDir.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith(".tmp_") }
+            ?.sortedByDescending { it.lastModified() }
+            ?: return
+        if (files.size > MAX_RECENT_CACHE_FILES) {
+            files.drop(MAX_RECENT_CACHE_FILES).forEach { it.delete() }
+        }
+    }
+
+    fun deleteCachedFileIfOwned(context: Context, uriString: String) {
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
+        if (uri.scheme != ContentResolver.SCHEME_FILE) return
+        val path = uri.path ?: return
+        val cacheDir = File(context.filesDir, RECENT_CACHE_DIR)
+        val file = File(path)
+        runCatching {
+            if (file.canonicalPath.startsWith(cacheDir.canonicalPath + File.separator)) {
+                file.delete()
+            }
+        }
+    }
+
+    fun clearAllCachedFiles(context: Context) {
+        val cacheDir = File(context.filesDir, RECENT_CACHE_DIR)
+        cacheDir.listFiles()?.forEach { it.delete() }
+    }
+
+    private fun sha256Prefix(value: String, hexChars: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return hex.take(hexChars)
+    }
+
+    private fun sanitizeFilename(name: String): String {
+        val cleaned = name.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_')
+        return cleaned.ifBlank { "document" }.take(120)
     }
 
     suspend fun isUriAccessible(context: Context, uri: Uri): Boolean = withContext(Dispatchers.IO) {
@@ -43,7 +151,10 @@ object DocumentMetadataResolver {
                 }
                 ContentResolver.SCHEME_CONTENT -> {
                     val docFile = DocumentFile.fromSingleUri(context, uri)
-                    if (docFile != null && !docFile.exists()) {
+                    if (docFile?.canRead() == true) {
+                        return@withContext true
+                    }
+                    if (DocumentsContract.isDocumentUri(context, uri)) {
                         return@withContext false
                     }
                     context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false

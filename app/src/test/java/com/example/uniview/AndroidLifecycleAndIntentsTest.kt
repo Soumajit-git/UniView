@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
+import com.example.uniview.data.DocumentMetadataResolver
 import com.example.uniview.data.RecentDocumentsRepository
 import com.example.uniview.model.RecentDocument
 import com.example.uniview.ui.home.HomeEvent
@@ -22,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -42,10 +44,11 @@ class AndroidLifecycleAndIntentsTest {
     @Before
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
+        DocumentMetadataResolver.clearAllCachedFiles(app)
     }
 
     @Test
-    fun revokedAndDeletedRecentFileUrisAreRemovedGracefully() = runTest {
+    fun revokedAndDeletedRecentFileUrisAreMarkedUnavailableWithoutAutoWiping() = runTest {
         val repo = RecentDocumentsRepository(app)
 
         // 1. Deleted file:// URI (both DOCX and PDF)
@@ -71,17 +74,25 @@ class AndroidLifecycleAndIntentsTest {
         repo.upsertDocument(docxDoc)
         repo.upsertDocument(pdfDoc)
 
-        // ViewerViewModel opening a deleted PDF must catch FileNotFoundException, remove from Recent, and show Error
+        // ViewerViewModel opening a deleted PDF must catch FileNotFoundException, show Error, and NOT delete Recent entry
         val viewerVm = ViewerViewModel(app)
         viewerVm.openDocument(pdfDoc, forceReload = true)
         waitUntilState(viewerVm) { it is ViewerUiState.Error }
         val pdfErr = viewerVm.uiState.value as ViewerUiState.Error
         assertTrue(pdfErr.isPermissionOrMissing)
         assertEquals("File Not Found", pdfErr.title)
-        assertFalse(repo.recentDocuments.first().any { it.uriString == pdfDoc.uriString })
+        assertTrue(repo.recentDocuments.first().any { it.uriString == pdfDoc.uriString })
 
-        // HomeViewModel clicking a deleted DOCX must remove it and emit ShowMessage
+        // HomeViewModel startup validation must mark missing URIs unavailable without deleting them
         val homeVm = HomeViewModel(app)
+        homeVm.validateRecentFilesIfNeeded()
+        waitUntil(timeoutMs = 5_000) {
+            homeVm.unavailableUris.value.containsAll(setOf(docxDoc.uriString, pdfDoc.uriString))
+        }
+        assertTrue(repo.recentDocuments.first().any { it.uriString == docxDoc.uriString })
+        assertTrue(repo.recentDocuments.first().any { it.uriString == pdfDoc.uriString })
+
+        // Clicking an unavailable DOCX must keep it in Recent Files and emit ShowMessage
         val emitted = mutableListOf<HomeEvent>()
         val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
             homeVm.events.collect { emitted.add(it) }
@@ -95,9 +106,16 @@ class AndroidLifecycleAndIntentsTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         collectJob.cancel()
 
-        assertTrue("Expected ShowMessage event when clicking deleted file", emitted.isNotEmpty())
+        assertTrue("Expected ShowMessage event when clicking unavailable file", emitted.isNotEmpty())
         assertTrue(emitted.first() is HomeEvent.ShowMessage)
-        assertFalse(repo.recentDocuments.first().any { it.uriString == docxDoc.uriString })
+        assertTrue(repo.recentDocuments.first().any { it.uriString == docxDoc.uriString })
+
+        // Manual clearUnavailable removes unavailable entries
+        homeVm.clearUnavailable()
+        waitUntil(timeoutMs = 5_000) {
+            kotlinx.coroutines.runBlocking { repo.recentDocuments.first().isEmpty() }
+        }
+        assertTrue(homeVm.unavailableUris.value.isEmpty())
 
         // 2. Revoked content:// URI throwing SecurityException
         Robolectric.buildContentProvider(RevokedContentProvider::class.java)
@@ -118,7 +136,46 @@ class AndroidLifecycleAndIntentsTest {
         val secErr = viewerVm.uiState.value as ViewerUiState.Error
         assertTrue(secErr.isPermissionOrMissing)
         assertEquals("Permission Revoked", secErr.title)
-        assertFalse(repo.recentDocuments.first().any { it.uriString == revokedUri })
+        assertTrue(repo.recentDocuments.first().any { it.uriString == revokedUri })
+    }
+
+    @Test
+    fun nonPersistableExternalUriCopiesIntoRecentCacheAndCapsAt15Files() = runTest {
+        Robolectric.buildContentProvider(NonPersistableContentProvider::class.java)
+            .create("com.example.uniview.externalshare")
+
+        val originalAction = DocumentMetadataResolver.persistUriPermissionAction
+        DocumentMetadataResolver.persistUriPermissionAction = { _, uri ->
+            throw SecurityException("External URI does not grant persistable permission: $uri")
+        }
+        try {
+            // Open 18 external non-persistable URIs to verify caching + 15-file cap
+            var lastResolved: RecentDocument? = null
+            for (idx in 1..18) {
+                val uri = Uri.parse("content://com.example.uniview.externalshare/doc_$idx.txt")
+                val resolved = DocumentMetadataResolver.resolveAndPersistRecentDocument(
+                    context = app,
+                    uri = uri,
+                    openedAtMillis = 1_000L + idx
+                )
+                assertNotNull(resolved)
+                lastResolved = resolved
+                assertTrue(
+                    "Expected cached file:// URI in recent_cache, got ${resolved!!.uriString}",
+                    resolved.uriString.startsWith("file://") && resolved.uriString.contains("recent_cache")
+                )
+                assertTrue(DocumentMetadataResolver.isUriAccessible(app, Uri.parse(resolved.uriString)))
+                Thread.sleep(5)
+            }
+
+            val cacheDir = File(app.filesDir, "recent_cache")
+            val cachedFiles = cacheDir.listFiles()?.filter { it.isFile && !it.name.startsWith(".tmp_") }.orEmpty()
+            assertEquals("recent_cache must be capped at 15 files", 15, cachedFiles.size)
+            val latestFile = File(Uri.parse(lastResolved!!.uriString).path!!)
+            assertTrue("Most recent cached file must remain intact", latestFile.exists())
+        } finally {
+            DocumentMetadataResolver.persistUriPermissionAction = originalAction
+        }
     }
 
     @Test
@@ -247,6 +304,32 @@ class AndroidLifecycleAndIntentsTest {
         override fun getType(uri: Uri): String = "text/plain"
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
             throw SecurityException("Permission Denial: reading $uri requires persistent grant")
+        }
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+    }
+
+    private class NonPersistableContentProvider : ContentProvider() {
+        override fun onCreate(): Boolean = true
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?
+        ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply {
+            val name = uri.lastPathSegment ?: "external.txt"
+            addRow(arrayOf<Any>(name, 24L))
+        }
+
+        override fun getType(uri: Uri): String = "text/plain"
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+            val ctx = context ?: throw IllegalStateException("Context missing")
+            val tmp = File(ctx.cacheDir, "provider_${uri.lastPathSegment ?: "doc.txt"}")
+            tmp.writeText("External payload for ${uri.lastPathSegment}")
+            return ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
         }
 
         override fun insert(uri: Uri, values: ContentValues?): Uri? = null

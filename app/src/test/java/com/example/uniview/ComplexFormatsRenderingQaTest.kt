@@ -87,24 +87,38 @@ class ComplexFormatsRenderingQaTest {
     private companion object {
         val WORD_FORMATS = setOf(
             DocumentFormat.DOCX,
+            DocumentFormat.DOCM,
             DocumentFormat.DOTX,
+            DocumentFormat.DOTM,
             DocumentFormat.DOC,
+            DocumentFormat.DOT,
             DocumentFormat.ODT,
+            DocumentFormat.OTT,
             DocumentFormat.RTF
         )
         val SPREADSHEET_FORMATS = setOf(
             DocumentFormat.XLSX,
             DocumentFormat.XLSM,
+            DocumentFormat.XLTX,
+            DocumentFormat.XLTM,
             DocumentFormat.XLS,
+            DocumentFormat.XLT,
             DocumentFormat.ODS,
+            DocumentFormat.OTS,
             DocumentFormat.CSV,
             DocumentFormat.TSV
         )
         val PRESENTATION_FORMATS = setOf(
             DocumentFormat.PPTX,
+            DocumentFormat.PPTM,
             DocumentFormat.PPSX,
+            DocumentFormat.PPSM,
+            DocumentFormat.POTX,
+            DocumentFormat.POTM,
             DocumentFormat.PPT,
-            DocumentFormat.ODP
+            DocumentFormat.POT,
+            DocumentFormat.ODP,
+            DocumentFormat.OTP
         )
         val BOOK_AND_FIXED_FORMATS = setOf(
             DocumentFormat.EPUB,
@@ -124,13 +138,13 @@ class ComplexFormatsRenderingQaTest {
     }
 
     @Test
-    fun qaAll26FormatsHaveExplicitQaCoverage() {
+    fun qaAll40FormatsHaveExplicitQaCoverage() {
         val allCovered = WORD_FORMATS +
             SPREADSHEET_FORMATS +
             PRESENTATION_FORMATS +
             BOOK_AND_FIXED_FORMATS +
             PLAIN_AND_STRUCTURED_FORMATS
-        assertEquals(26, DocumentFormat.entries.size)
+        assertEquals(40, DocumentFormat.entries.size)
         assertEquals(
             "Every DocumentFormat entry must be exercised in QA",
             DocumentFormat.entries.toSet(),
@@ -144,9 +158,9 @@ class ComplexFormatsRenderingQaTest {
         var counter = 0
         setupViewerHost(payloadState, enableAccessibility = true)
 
-        // 1. DOCX & DOTX (styles inheritance, theme colors, AlternateContent, txbx, image, borderless + nested table, vMerge)
+        // 1. DOCX, DOCM, DOTX, DOTM
         val docxBytes = buildComplexDocxBytes()
-        for (fmt in listOf(DocumentFormat.DOCX, DocumentFormat.DOTX)) {
+        for (fmt in listOf(DocumentFormat.DOCX, DocumentFormat.DOCM, DocumentFormat.DOTX, DocumentFormat.DOTM)) {
             val loaded = loadTempFile(fmt, "complex.${fmt.extension}", docxBytes)
             val word = loaded.document as RenderedDocument.Word
             assertTrue(word.blocks.any { it is WordBlock.ImageBlock })
@@ -159,20 +173,26 @@ class ComplexFormatsRenderingQaTest {
             }
         }
 
-        // 2. DOC (OLE2 binary Word 97-2003 with bold styling & multi-paragraph structure)
-        val docLoaded = loadTempFile(DocumentFormat.DOC, "complex.doc", buildComplexWord97DocBytes())
-        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.DOC, "complex.doc", docLoaded.document, null, darkTheme = false) {
-            composeRule.onNodeWithText("Quarterly Engineering Brief", substring = true).assertIsDisplayed()
+        // 2. DOC & DOT (OLE2 binary Word 97-2003 with bold styling & multi-paragraph structure)
+        val docBytes = buildComplexWord97DocBytes()
+        for (fmt in listOf(DocumentFormat.DOC, DocumentFormat.DOT)) {
+            val docLoaded = loadTempFile(fmt, "complex.${fmt.extension}", docBytes)
+            assertRenderedInViewer(payloadState, ++counter, fmt, "complex.${fmt.extension}", docLoaded.document, null, darkTheme = false) {
+                composeRule.onNodeWithText("Quarterly Engineering Brief", substring = true).assertIsDisplayed()
+            }
         }
 
-        // 3. ODT (styles, headings, spans, bullet list, drawing frame textbox + image, spanned shaded table)
-        val odtLoaded = loadTempFile(DocumentFormat.ODT, "complex.odt", buildComplexOdtBytes())
-        val odtWord = odtLoaded.document as RenderedDocument.Word
-        assertTrue(odtWord.blocks.any { it is WordBlock.ImageBlock })
-        assertTrue(odtWord.blocks.any { it is WordBlock.Table })
-        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.ODT, "complex.odt", odtLoaded.document, null, darkTheme = true) {
-            composeRule.onNodeWithText("ODT Complex Spec", substring = true).assertIsDisplayed()
-            composeRule.onNodeWithText("Framed Note", substring = true).assertIsDisplayed()
+        // 3. ODT & OTT (styles, headings, spans, bullet list, drawing frame textbox + image, spanned shaded table)
+        val odtBytes = buildComplexOdtBytes()
+        for (fmt in listOf(DocumentFormat.ODT, DocumentFormat.OTT)) {
+            val odtLoaded = loadTempFile(fmt, "complex.${fmt.extension}", odtBytes)
+            val odtWord = odtLoaded.document as RenderedDocument.Word
+            assertTrue(odtWord.blocks.any { it is WordBlock.ImageBlock })
+            assertTrue(odtWord.blocks.any { it is WordBlock.Table })
+            assertRenderedInViewer(payloadState, ++counter, fmt, "complex.${fmt.extension}", odtLoaded.document, null, darkTheme = true) {
+                composeRule.onNodeWithText("ODT Complex Spec", substring = true).assertIsDisplayed()
+                composeRule.onNodeWithText("Framed Note", substring = true).assertIsDisplayed()
+            }
         }
 
         // 4. RTF (font table, color table, unicode, formatting, table)
@@ -189,9 +209,9 @@ class ComplexFormatsRenderingQaTest {
         var counter = 0
         setupViewerHost(payloadState, enableAccessibility = true)
 
-        // 5. XLSX & XLSM (multi-sheet, sharedStrings rich text excluding rPh, inlineStr, formulas, merges, borders, fills)
+        // 5. XLSX, XLSM, XLTX, XLTM (multi-sheet, sharedStrings rich text excluding rPh, inlineStr, formulas, merges, borders, fills)
         val xlsxBytes = buildComplexXlsxBytes()
-        for (fmt in listOf(DocumentFormat.XLSX, DocumentFormat.XLSM)) {
+        for (fmt in listOf(DocumentFormat.XLSX, DocumentFormat.XLSM, DocumentFormat.XLTX, DocumentFormat.XLTM)) {
             val loaded = loadTempFile(fmt, "complex.${fmt.extension}", xlsxBytes)
             val sheetDoc = loaded.document as RenderedDocument.Spreadsheet
             assertEquals(2, sheetDoc.sheets.size)
@@ -207,18 +227,24 @@ class ComplexFormatsRenderingQaTest {
             }
         }
 
-        // 6. XLS (OLE2 HSSFWorkbook with multi-sheet, merged region, custom colors, borders, formulas)
-        val xlsLoaded = loadTempFile(DocumentFormat.XLS, "complex.xls", buildComplexXlsBytes())
-        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.XLS, "complex.xls", xlsLoaded.document, null, darkTheme = true) {
-            composeRule.onNodeWithText("Region").assertIsDisplayed()
-            composeRule.onNodeWithText("APAC").assertIsDisplayed()
+        // 6. XLS & XLT (OLE2 HSSFWorkbook with multi-sheet, merged region, custom colors, borders, formulas)
+        val xlsBytes = buildComplexXlsBytes()
+        for (fmt in listOf(DocumentFormat.XLS, DocumentFormat.XLT)) {
+            val xlsLoaded = loadTempFile(fmt, "complex.${fmt.extension}", xlsBytes)
+            assertRenderedInViewer(payloadState, ++counter, fmt, "complex.${fmt.extension}", xlsLoaded.document, null, darkTheme = true) {
+                composeRule.onNodeWithText("Region").assertIsDisplayed()
+                composeRule.onNodeWithText("APAC").assertIsDisplayed()
+            }
         }
 
-        // 7. ODS (multi-sheet, repeated cols, spanned cells, fills, borders)
-        val odsLoaded = loadTempFile(DocumentFormat.ODS, "complex.ods", buildComplexOdsBytes())
-        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.ODS, "complex.ods", odsLoaded.document, null, darkTheme = false) {
-            composeRule.onNodeWithText("Department").assertIsDisplayed()
-            composeRule.onNodeWithText("Engineering").assertIsDisplayed()
+        // 7. ODS & OTS (multi-sheet, repeated cols, spanned cells, fills, borders)
+        val odsBytes = buildComplexOdsBytes()
+        for (fmt in listOf(DocumentFormat.ODS, DocumentFormat.OTS)) {
+            val odsLoaded = loadTempFile(fmt, "complex.${fmt.extension}", odsBytes)
+            assertRenderedInViewer(payloadState, ++counter, fmt, "complex.${fmt.extension}", odsLoaded.document, null, darkTheme = false) {
+                composeRule.onNodeWithText("Department").assertIsDisplayed()
+                composeRule.onNodeWithText("Engineering").assertIsDisplayed()
+            }
         }
 
         // 8. CSV & TSV (BOM, quoted multiline, escaped quotes, UTF-8 emojis/CJK/Arabic, 120 rows)
@@ -240,9 +266,16 @@ class ComplexFormatsRenderingQaTest {
         var counter = 0
         setupViewerHost(payloadState, enableAccessibility = true)
 
-        // 9. PPTX & PPSX (theme + slideMaster + slideLayout, dark bg + white text, grpSp, cxnSp, oval, image, table, notes)
+        // 9. PPTX, PPTM, PPSX, PPSM, POTX, POTM (theme + slideMaster + slideLayout, dark bg + white text, grpSp, cxnSp, oval, image, table, notes)
         val pptxBytes = buildComplexPptxBytes()
-        for (fmt in listOf(DocumentFormat.PPTX, DocumentFormat.PPSX)) {
+        for (fmt in listOf(
+            DocumentFormat.PPTX,
+            DocumentFormat.PPTM,
+            DocumentFormat.PPSX,
+            DocumentFormat.PPSM,
+            DocumentFormat.POTX,
+            DocumentFormat.POTM
+        )) {
             val loaded = loadTempFile(fmt, "complex.${fmt.extension}", pptxBytes)
             val pres = loaded.document as RenderedDocument.Presentation
             assertEquals(2, pres.slides.size)
@@ -262,22 +295,45 @@ class ComplexFormatsRenderingQaTest {
             }
         }
 
-        // 10. PPT (OLE2 Escher Slide 0x03EE with positioned fill shape + picture blip + slide 2)
-        val pptLoaded = loadTempFile(DocumentFormat.PPT, "complex.ppt", buildComplexPptBytes())
-        val pptPres = pptLoaded.document as RenderedDocument.Presentation
-        assertEquals(2, pptPres.slides.size)
-        assertTrue(pptPres.slides[0].elements.any { it is SlideElement.ImageElement })
-        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.PPT, "complex.ppt", pptLoaded.document, null, darkTheme = false) {
-            composeRule.onNodeWithText("Escher Executive Deck", substring = true).assertIsDisplayed()
+        // 9b. Zero-slide .potx template renders layout preview
+        val emptyPotxLoaded = loadTempFile(DocumentFormat.POTX, "blank_template.potx", buildBlankPotxBytes())
+        val emptyPotx = emptyPotxLoaded.document as RenderedDocument.Presentation
+        assertTrue(emptyPotx.slides.isNotEmpty())
+        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.POTX, "blank_template.potx", emptyPotxLoaded.document, null, darkTheme = false) {
+            composeRule.onNodeWithText("Slide 1 of 1").assertIsDisplayed()
+            composeRule.onNodeWithText("Template Layout", substring = true).assertIsDisplayed()
         }
 
-        // 11. ODP (styles page-layout + master-page + graphic-properties fill/stroke + group + ellipse + table + notes)
-        val odpLoaded = loadTempFile(DocumentFormat.ODP, "complex.odp", buildComplexOdpBytes())
-        val odpPres = odpLoaded.document as RenderedDocument.Presentation
-        assertTrue(odpPres.slides[0].elements.any { it is SlideElement.TextShape && it.isOval })
-        assertTrue(odpPres.slides[0].elements.any { it is SlideElement.ImageElement })
-        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.ODP, "complex.odp", odpLoaded.document, null, darkTheme = true) {
-            composeRule.onNodeWithText("ODP Board Summary", substring = true).assertIsDisplayed()
+        // 10. PPT & POT (OLE2 Escher Slide 0x03EE with positioned fill shape + picture blip + slide 2)
+        val pptBytes = buildComplexPptBytes()
+        for (fmt in listOf(DocumentFormat.PPT, DocumentFormat.POT)) {
+            val pptLoaded = loadTempFile(fmt, "complex.${fmt.extension}", pptBytes)
+            val pptPres = pptLoaded.document as RenderedDocument.Presentation
+            assertEquals(2, pptPres.slides.size)
+            assertTrue(pptPres.slides[0].elements.any { it is SlideElement.ImageElement })
+            assertRenderedInViewer(payloadState, ++counter, fmt, "complex.${fmt.extension}", pptLoaded.document, null, darkTheme = false) {
+                composeRule.onNodeWithText("Escher Executive Deck", substring = true).assertIsDisplayed()
+            }
+        }
+
+        // 11. ODP & OTP (styles page-layout + master-page + graphic-properties fill/stroke + group + ellipse + table + notes)
+        val odpBytes = buildComplexOdpBytes()
+        for (fmt in listOf(DocumentFormat.ODP, DocumentFormat.OTP)) {
+            val odpLoaded = loadTempFile(fmt, "complex.${fmt.extension}", odpBytes)
+            val odpPres = odpLoaded.document as RenderedDocument.Presentation
+            assertTrue(odpPres.slides[0].elements.any { it is SlideElement.TextShape && it.isOval })
+            assertTrue(odpPres.slides[0].elements.any { it is SlideElement.ImageElement })
+            assertRenderedInViewer(payloadState, ++counter, fmt, "complex.${fmt.extension}", odpLoaded.document, null, darkTheme = true) {
+                composeRule.onNodeWithText("ODP Board Summary", substring = true).assertIsDisplayed()
+            }
+        }
+
+        // 11b. Zero-slide .otp template renders master-page preview
+        val emptyOtpLoaded = loadTempFile(DocumentFormat.OTP, "blank_template.otp", buildBlankOtpBytes())
+        val emptyOtp = emptyOtpLoaded.document as RenderedDocument.Presentation
+        assertTrue(emptyOtp.slides.isNotEmpty())
+        assertRenderedInViewer(payloadState, ++counter, DocumentFormat.OTP, "blank_template.otp", emptyOtpLoaded.document, null, darkTheme = false) {
+            composeRule.onNodeWithText("Master Placeholder", substring = true).assertIsDisplayed()
         }
     }
 
@@ -1205,6 +1261,84 @@ class ComplexFormatsRenderingQaTest {
             fs.writeFilesystem(fsOut)
         }
         return fsOut.toByteArray()
+    }
+
+    private fun buildBlankPotxBytes(): ByteArray {
+        val presXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+              <p:sldSz cx="12192000" cy="6858000"/>
+            </p:presentation>
+        """.trimIndent()
+        val masterXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="F8FAFC"/></a:solidFill></p:bgPr></p:bg><p:spTree/></p:cSld>
+              <p:clrMap bg1="lt1" tx1="dk1" accent1="accent1"/>
+            </p:sldMaster>
+        """.trimIndent()
+        val layoutXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree>
+                <p:sp>
+                  <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                  <p:spPr><a:xfrm><a:off x="609600" y="342900"/><a:ext cx="10972800" cy="914400"/></a:xfrm></p:spPr>
+                  <p:txBody><a:p><a:r><a:t>Template Layout Title</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+              </p:spTree></p:cSld>
+            </p:sldLayout>
+        """.trimIndent()
+        val layoutRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rM" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        return createZipBytes(
+            "ppt/presentation.xml" to presXml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slideMasters/slideMaster1.xml" to masterXml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slideLayouts/slideLayout1.xml" to layoutXml.toByteArray(StandardCharsets.UTF_8),
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels" to layoutRels.toByteArray(StandardCharsets.UTF_8)
+        )
+    }
+
+    private fun buildBlankOtpBytes(): ByteArray {
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                                    xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+                                    xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+                                    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+                                    xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+                                    xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">
+              <office:automatic-styles>
+                <style:page-layout style:name="PL1">
+                  <style:page-layout-properties fo:page-width="25.4cm" fo:page-height="19.05cm"/>
+                </style:page-layout>
+              </office:automatic-styles>
+              <office:master-styles>
+                <style:master-page style:name="Default" style:page-layout-name="PL1">
+                  <draw:frame svg:x="2cm" svg:y="2cm" svg:width="20cm" svg:height="3cm">
+                    <draw:text-box><text:p>Master Placeholder Title</text:p></draw:text-box>
+                  </draw:frame>
+                </style:master-page>
+              </office:master-styles>
+            </office:document-styles>
+        """.trimIndent()
+        val contentXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0">
+              <office:body><office:presentation/></office:body>
+            </office:document-content>
+        """.trimIndent()
+        return createZipBytes(
+            "mimetype" to "application/vnd.oasis.opendocument.presentation-template".toByteArray(StandardCharsets.UTF_8),
+            "styles.xml" to stylesXml.toByteArray(StandardCharsets.UTF_8),
+            "content.xml" to contentXml.toByteArray(StandardCharsets.UTF_8)
+        )
     }
 
     private fun createZipBytes(vararg entries: Pair<String, ByteArray>): ByteArray {

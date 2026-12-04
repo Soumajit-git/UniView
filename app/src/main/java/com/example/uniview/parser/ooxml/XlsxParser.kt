@@ -5,12 +5,15 @@ import com.example.uniview.model.CellStyleInfo
 import com.example.uniview.model.CorruptedDocumentException
 import com.example.uniview.model.DocTextAlign
 import com.example.uniview.model.RenderedDocument
+import com.example.uniview.model.SheetChart
 import com.example.uniview.model.SheetData
 import com.example.uniview.model.SheetImage
 import com.example.uniview.model.SlideVerticalAlign
+import com.example.uniview.parser.ooxml.OoxmlXmlUtils.DEFAULT_CLR_MAP
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.attributeLocalOrNs
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.findElementsByLocalName
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.findFirstChildLocal
+import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseDrawingChartXml
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseRelationships
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseThemeColors
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.parseXml
@@ -27,7 +30,9 @@ import java.time.format.TextStyle
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal object XlsxParser {
 
@@ -35,9 +40,44 @@ internal object XlsxParser {
         val bold: Boolean = false,
         val italic: Boolean = false,
         val underline: Boolean = false,
+        val strikethrough: Boolean = false,
         val fontSizeSp: Float? = null,
         val colorArgb: Int? = null
     )
+
+    private data class XlsxDxfStyle(
+        val backgroundColorArgb: Int? = null,
+        val textColorArgb: Int? = null,
+        val bold: Boolean? = null,
+        val italic: Boolean? = null,
+        val underline: Boolean? = null,
+        val strikethrough: Boolean? = null
+    )
+
+    private data class XlsxStylesResult(
+        val cellStyles: Map<Int, CellStyleInfo> = emptyMap(),
+        val dxfStyles: List<XlsxDxfStyle> = emptyList()
+    )
+
+    private data class XlsxDrawingsResult(
+        val images: List<SheetImage> = emptyList(),
+        val charts: List<SheetChart> = emptyList(),
+        val textAnnotations: List<String> = emptyList()
+    )
+
+    private val SCI_FORMAT_REGEX = Regex("[0#]E[+-]", RegexOption.IGNORE_CASE)
+    private val BRACKET_CURRENCY_REGEX = Regex("\\[\\$([^-\\]]+)")
+    private val QUOTED_LITERAL_REGEX = Regex("\"([^\"]+)\"")
+    private val FIXED_FRAC_DENOM_REGEX = Regex("/(\\d+)")
+    private val CELL_REF_REGEX = Regex("""\$?[A-Za-z]{1,3}\$?\d{1,5}""")
+    private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
+    private val US_DECIMAL_SYMBOLS = DecimalFormatSymbols(Locale.US)
+    private val decimalFormatCache = ThreadLocal.withInitial { HashMap<String, DecimalFormat>() }
+
+    private fun cachedDecimalFormat(pattern: String): DecimalFormat {
+        val cache = decimalFormatCache.get() ?: return DecimalFormat(pattern, US_DECIMAL_SYMBOLS)
+        return cache.getOrPut(pattern) { DecimalFormat(pattern, US_DECIMAL_SYMBOLS) }
+    }
 
     private val BUILTIN_EXCEL_NUM_FMTS = mapOf(
         0 to "General",
@@ -87,31 +127,54 @@ internal object XlsxParser {
             ?.let(::parseThemeColors)
             .orEmpty()
 
-        val cellStyles = entries["xl/styles.xml"]
+        val stylesResult = entries["xl/styles.xml"]
             ?.let { parseXlsxStyles(it, themeColors) }
-            .orEmpty()
+            ?: XlsxStylesResult()
 
         val workbookDoc = parseXml(workbookBytes)
-        val sheetElements = findElementsByLocalName(workbookDoc.documentElement, "sheet")
+        val allSheetElements = findElementsByLocalName(workbookDoc.documentElement, "sheet")
+        val visibleSheetElements = allSheetElements.filter {
+            !it.getAttribute("state").equals("veryHidden", ignoreCase = true)
+        }.ifEmpty { allSheetElements }
 
         val sheets = mutableListOf<SheetData>()
-        sheetElements.forEachIndexed { index, sheetEl ->
+        visibleSheetElements.forEachIndexed { index, sheetEl ->
             val name = sheetEl.getAttribute("name").ifBlank { "Sheet ${index + 1}" }
             val rId = sheetEl.attributeLocalOrNs("id")
             val targetPath = rId?.let { relsMap[it] }
                 ?: "xl/worksheets/sheet${index + 1}.xml"
 
             val sheetBytes = entries[targetPath] ?: return@forEachIndexed
-            sheets.add(parseXlsxSheet(name, targetPath, sheetBytes, sharedStrings, cellStyles, entries))
+            sheets.add(
+                parseXlsxSheet(
+                    name = name,
+                    sheetPath = targetPath,
+                    bytes = sheetBytes,
+                    sharedStrings = sharedStrings,
+                    stylesResult = stylesResult,
+                    themeColors = themeColors,
+                    entries = entries
+                )
+            )
         }
 
         if (sheets.isEmpty()) {
-            entries.keys
+            entries.keys.asSequence()
                 .filter { it.startsWith("xl/worksheets/sheet") && it.endsWith(".xml") }
                 .sorted()
                 .forEachIndexed { index, path ->
                     val bytes = entries[path] ?: return@forEachIndexed
-                    sheets.add(parseXlsxSheet("Sheet ${index + 1}", path, bytes, sharedStrings, cellStyles, entries))
+                    sheets.add(
+                        parseXlsxSheet(
+                            name = "Sheet ${index + 1}",
+                            sheetPath = path,
+                            bytes = bytes,
+                            sharedStrings = sharedStrings,
+                            stylesResult = stylesResult,
+                            themeColors = themeColors,
+                            entries = entries
+                        )
+                    )
                 }
         }
 
@@ -122,8 +185,8 @@ internal object XlsxParser {
         return RenderedDocument.Spreadsheet(sheets = sheets)
     }
 
-    private fun parseXlsxStyles(bytes: ByteArray, themeColors: List<Int>): Map<Int, CellStyleInfo> {
-        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return emptyMap()
+    private fun parseXlsxStyles(bytes: ByteArray, themeColors: List<Int>): XlsxStylesResult {
+        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return XlsxStylesResult()
         val root = doc.documentElement
 
         val customNumFmts = mutableMapOf<Int, String>()
@@ -145,20 +208,36 @@ internal object XlsxParser {
                 val italic = iEl != null && iEl.getAttribute("val").let { it != "0" && !it.equals("false", true) }
                 val uEl = findFirstChildLocal(fEl, "u")
                 val underline = uEl != null && uEl.getAttribute("val").let { it != "none" }
+                val sEl = findFirstChildLocal(fEl, "strike")
+                val strike = sEl != null && sEl.getAttribute("val").let { it != "0" && !it.equals("false", true) }
                 val sz = findFirstChildLocal(fEl, "sz")?.getAttribute("val")?.toFloatOrNull()?.coerceIn(8f, 48f)
                 val color = findFirstChildLocal(fEl, "color")?.let { resolveDrawingOrExcelColor(it, themeColors) }
-                XlsxFont(bold = bold, italic = italic, underline = underline, fontSizeSp = sz, colorArgb = color)
+                XlsxFont(
+                    bold = bold,
+                    italic = italic,
+                    underline = underline,
+                    strikethrough = strike,
+                    fontSizeSp = sz,
+                    colorArgb = color
+                )
             }
         }.orEmpty()
 
         val fills = findFirstChildLocal(root, "fills")?.let { fillsEl ->
             findElementsByLocalName(fillsEl, "fill").map { fillEl ->
                 val patternFill = findFirstChildLocal(fillEl, "patternFill")
-                val patternType = patternFill?.getAttribute("patternType").orEmpty()
-                if (patternType == "none" || patternType == "gray125" || patternType.isBlank()) {
-                    null
+                if (patternFill != null) {
+                    val patternType = patternFill.getAttribute("patternType")
+                    if (patternType == "none" || patternType == "gray125" || patternType.isBlank()) {
+                        null
+                    } else {
+                        findFirstChildLocal(patternFill, "fgColor")
+                            ?.let { resolveDrawingOrExcelColor(it, themeColors) }
+                    }
                 } else {
-                    patternFill?.let { findFirstChildLocal(it, "fgColor") }
+                    findFirstChildLocal(fillEl, "gradientFill")
+                        ?.let { findElementsByLocalName(it, "stop").firstOrNull() }
+                        ?.let { findFirstChildLocal(it, "color") }
                         ?.let { resolveDrawingOrExcelColor(it, themeColors) }
                 }
             }
@@ -174,7 +253,40 @@ internal object XlsxParser {
             }
         }.orEmpty()
 
-        val cellXfsEl = findFirstChildLocal(root, "cellXfs") ?: return emptyMap()
+        val dxfStyles = findFirstChildLocal(root, "dxfs")?.let { dxfsEl ->
+            findElementsByLocalName(dxfsEl, "dxf").map { dxf ->
+                val fEl = findFirstChildLocal(dxf, "font")
+                val bold = fEl?.let { findFirstChildLocal(it, "b") }?.let { el ->
+                    el.getAttribute("val").let { it != "0" && !it.equals("false", true) }
+                }
+                val italic = fEl?.let { findFirstChildLocal(it, "i") }?.let { el ->
+                    el.getAttribute("val").let { it != "0" && !it.equals("false", true) }
+                }
+                val underline = fEl?.let { findFirstChildLocal(it, "u") }?.let { el ->
+                    el.getAttribute("val") != "none"
+                }
+                val strike = fEl?.let { findFirstChildLocal(it, "strike") }?.let { el ->
+                    el.getAttribute("val").let { it != "0" && !it.equals("false", true) }
+                }
+                val textColor = fEl?.let { findFirstChildLocal(it, "color") }
+                    ?.let { resolveDrawingOrExcelColor(it, themeColors) }
+                val fillEl = findFirstChildLocal(dxf, "fill")?.let { findFirstChildLocal(it, "patternFill") }
+                val bgColor = fillEl?.let { pf ->
+                    findFirstChildLocal(pf, "bgColor")?.let { resolveDrawingOrExcelColor(it, themeColors) }
+                        ?: findFirstChildLocal(pf, "fgColor")?.let { resolveDrawingOrExcelColor(it, themeColors) }
+                }
+                XlsxDxfStyle(
+                    backgroundColorArgb = bgColor,
+                    textColorArgb = textColor,
+                    bold = bold,
+                    italic = italic,
+                    underline = underline,
+                    strikethrough = strike
+                )
+            }
+        }.orEmpty()
+
+        val cellXfsEl = findFirstChildLocal(root, "cellXfs") ?: return XlsxStylesResult(dxfStyles = dxfStyles)
         val result = mutableMapOf<Int, CellStyleInfo>()
         findElementsByLocalName(cellXfsEl, "xf").forEachIndexed { idx, xf ->
             val fontIdx = xf.getAttribute("fontId").toIntOrNull() ?: -1
@@ -228,10 +340,11 @@ internal object XlsxParser {
                 wrapText = wrapText,
                 verticalAlign = verticalAlign,
                 numberFormat = formatCode,
-                rotationDeg = rotationDeg
+                rotationDeg = rotationDeg,
+                strikethrough = font?.strikethrough == true
             )
         }
-        return result
+        return XlsxStylesResult(cellStyles = result, dxfStyles = dxfStyles)
     }
 
     private fun formatExcelNumber(rawValue: String, formatCode: String?): String {
@@ -268,7 +381,7 @@ internal object XlsxParser {
                     repeat(decimals) { append('0') }
                 }
             }
-            val df = DecimalFormat(pattern, DecimalFormatSymbols(Locale.US))
+            val df = cachedDecimalFormat(pattern)
             val formatted = df.format(absNum * 100.0) + "%"
             return if (useParensForNegative) "($formatted)" else formatted
         }
@@ -277,7 +390,7 @@ internal object XlsxParser {
             return formatExcelFraction(num, unquoted) ?: rawValue
         }
 
-        if (Regex("[0#]E[+-]", RegexOption.IGNORE_CASE).containsMatchIn(unquoted)) {
+        if (SCI_FORMAT_REGEX.containsMatchIn(unquoted)) {
             val decimals = countFormatDecimals(unquoted.substringBefore('E', unquoted.substringBefore('e')))
             val pattern = buildString {
                 append("0")
@@ -287,7 +400,7 @@ internal object XlsxParser {
                 }
                 append("E00")
             }
-            val formatted = DecimalFormat(pattern, DecimalFormatSymbols(Locale.US)).format(num)
+            val formatted = cachedDecimalFormat(pattern).format(num)
             return if (unquoted.contains("E+", ignoreCase = true) && !formatted.contains("E-")) {
                 formatted.replace("E", "E+")
             } else {
@@ -305,11 +418,11 @@ internal object XlsxParser {
                 repeat(decimals) { append('0') }
             }
         }
-        val df = DecimalFormat(pattern, DecimalFormatSymbols(Locale.US))
+        val df = cachedDecimalFormat(pattern)
         val formattedNumber = df.format(absNum)
         val withCurrency = if (currencySymbol != null) {
             if (isNegative && !useParensForNegative) {
-                "-${currencySymbol}${formattedNumber.removePrefix("-")}"
+                "-$currencySymbol${formattedNumber.removePrefix("-")}"
             } else {
                 "$currencySymbol$formattedNumber"
             }
@@ -546,9 +659,9 @@ internal object XlsxParser {
     }
 
     private fun extractExcelCurrencySymbol(section: String): String? {
-        val bracketCurrency = Regex("\\[\\$([^-\\]]+)").find(section)?.groupValues?.getOrNull(1)
+        val bracketCurrency = BRACKET_CURRENCY_REGEX.find(section)?.groupValues?.getOrNull(1)
         if (!bracketCurrency.isNullOrBlank()) return bracketCurrency
-        val quoted = Regex("\"([^\"]+)\"").find(section)?.groupValues?.getOrNull(1)
+        val quoted = QUOTED_LITERAL_REGEX.find(section)?.groupValues?.getOrNull(1)
         if (!quoted.isNullOrBlank() && quoted.any { it in listOf('$', '€', '£', '¥', '₹') }) {
             return quoted
         }
@@ -563,7 +676,7 @@ internal object XlsxParser {
         val frac = absVal - whole
         if (frac < 1e-6) return "$sign$whole"
 
-        val fixedDenom = Regex("/(\\d+)").find(unquoted)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val fixedDenom = FIXED_FRAC_DENOM_REGEX.find(unquoted)?.groupValues?.getOrNull(1)?.toIntOrNull()
         val (num, den) = if (fixedDenom != null && fixedDenom > 0) {
             (frac * fixedDenom).roundToInt() to fixedDenom
         } else {
@@ -624,11 +737,26 @@ internal object XlsxParser {
         sheetPath: String,
         bytes: ByteArray,
         sharedStrings: List<String>,
-        cellStyles: Map<Int, CellStyleInfo>,
+        stylesResult: XlsxStylesResult,
+        themeColors: List<Int>,
         entries: Map<String, ByteArray>
     ): SheetData {
+        val cellStyles = stylesResult.cellStyles
         val doc = parseXml(bytes)
         val root = doc.documentElement
+
+        val sheetDir = sheetPath.substringBeforeLast('/', "xl/worksheets")
+        val sheetRels = entries[partRelsPath(sheetPath)]
+            ?.let { parseRelationships(it, baseDir = sheetDir) }
+            .orEmpty()
+
+        val tabColorArgb = findFirstChildLocal(root, "sheetPr")
+            ?.let { findFirstChildLocal(it, "tabColor") }
+            ?.let { resolveDrawingOrExcelColor(it, themeColors) }
+
+        val sheetViewEl = findElementsByLocalName(root, "sheetView").firstOrNull()
+        val showGridLines = sheetViewEl?.getAttribute("showGridLines")
+            ?.let { it != "0" && !it.equals("false", true) } ?: true
 
         var frozenRowCount = 0
         var frozenColCount = 0
@@ -645,8 +773,9 @@ internal object XlsxParser {
         for (colEl in findElementsByLocalName(root, "col")) {
             val minC = colEl.getAttribute("min").toIntOrNull()?.minus(1) ?: continue
             val maxC = colEl.getAttribute("max").toIntOrNull()?.minus(1) ?: minC
+            val isHiddenCol = colEl.getAttribute("hidden").let { it == "1" || it.equals("true", true) }
             val wChars = colEl.getAttribute("width").toFloatOrNull() ?: continue
-            val dp = (wChars * 8.2f + 16f).coerceIn(64f, 300f)
+            val dp = if (isHiddenCol) 0f else (wChars * 8.2f + 16f).coerceIn(64f, 300f)
             for (c in minC..minOf(maxC, 499)) {
                 colWidthMap[c] = dp
             }
@@ -679,8 +808,13 @@ internal object XlsxParser {
             }
         }
 
+        val hyperlinkMap = parseSheetHyperlinks(root, sheetRels)
+        val commentMap = parseSheetComments(sheetRels, entries)
+
         val rowElements = findElementsByLocalName(root, "row")
         val rowMap = linkedMapOf<Int, MutableMap<Int, CellData>>()
+        val rawCellValues = mutableMapOf<Pair<Int, Int>, String>()
+        val pendingFormulas = mutableMapOf<Pair<Int, Int>, Pair<String, CellStyleInfo>>()
         val rowHeightsDp = mutableMapOf<Int, Float>()
         var maxRow = -1
         var maxCol = -1
@@ -691,9 +825,14 @@ internal object XlsxParser {
             fallbackRowIdx = rAttr + 1
             if (rAttr > 20_000) continue
 
-            rowEl.getAttribute("ht").toFloatOrNull()?.let { htPt ->
-                if (htPt > 0f) {
-                    rowHeightsDp[rAttr] = (htPt * 1.35f).coerceIn(22f, 320f)
+            val isHiddenRow = rowEl.getAttribute("hidden").let { it == "1" || it.equals("true", true) }
+            if (isHiddenRow) {
+                rowHeightsDp[rAttr] = 0f
+            } else {
+                rowEl.getAttribute("ht").toFloatOrNull()?.let { htPt ->
+                    if (htPt > 0f) {
+                        rowHeightsDp[rAttr] = (htPt * 1.35f).coerceIn(22f, 320f)
+                    }
                 }
             }
 
@@ -714,7 +853,18 @@ internal object XlsxParser {
 
                 val type = cEl.getAttribute("t")
                 val styleIdx = cEl.getAttribute("s").toIntOrNull()
-                val style = styleIdx?.let { cellStyles[it] } ?: CellStyleInfo()
+                val baseStyle = styleIdx?.let { cellStyles[it] } ?: CellStyleInfo()
+                val linkUrl = hyperlinkMap[rowIdx to colIdx]
+                val style = if (linkUrl != null) {
+                    baseStyle.copy(
+                        isHyperlink = true,
+                        underline = true,
+                        textColorArgb = baseStyle.textColorArgb ?: 0xFF1D4ED8.toInt()
+                    )
+                } else {
+                    baseStyle
+                }
+                val formulaText = findFirstChildLocal(cEl, "f")?.textContent?.trim()?.takeIf { it.isNotEmpty() }
                 val vText = findFirstChildLocal(cEl, "v")?.textContent
                 val rawValue = when (type) {
                     "s" -> {
@@ -731,6 +881,12 @@ internal object XlsxParser {
                     "str", "e" -> vText.orEmpty()
                     else -> vText ?: ""
                 }
+                if (rawValue.isNotEmpty()) {
+                    rawCellValues[rowIdx to colIdx] = rawValue
+                } else if (formulaText != null) {
+                    pendingFormulas[rowIdx to colIdx] = formulaText to style
+                }
+
                 val isNumericCell = type.isBlank() || type == "n"
                 val value = if (isNumericCell && rawValue.isNotBlank()) {
                     formatExcelNumber(rawValue, style.numberFormat)
@@ -740,14 +896,18 @@ internal object XlsxParser {
 
                 val span = mergeTopLeft[rowIdx to colIdx]
                 val isShadow = (rowIdx to colIdx) in mergeShadows
-                if (value.isNotEmpty() || style != CellStyleInfo() || span != null) {
+                val commentText = commentMap[rowIdx to colIdx]
+                if (value.isNotEmpty() || formulaText != null || commentText != null || linkUrl != null || style != CellStyleInfo() || span != null) {
                     val targetRowMap = if (rowIdx == rAttr) cellMap else rowMap.getOrPut(rowIdx) { mutableMapOf() }
                     targetRowMap[colIdx] = CellData(
                         value = value,
                         style = style,
                         colSpan = span?.second ?: 1,
                         rowSpan = span?.first ?: 1,
-                        isMergedShadow = isShadow
+                        isMergedShadow = isShadow,
+                        formula = formulaText,
+                        comment = commentText,
+                        hyperlinkUrl = linkUrl
                     )
                     if (rowIdx > maxRow) maxRow = rowIdx
                     if (colIdx > maxCol) maxCol = colIdx
@@ -755,7 +915,66 @@ internal object XlsxParser {
             }
         }
 
-        val embeddedImages = parseXlsxDrawings(root, sheetPath, entries)
+        // Attach comments or hyperlinks on otherwise unpopulated cells
+        (commentMap.keys + hyperlinkMap.keys).forEach { coord ->
+            val (rIdx, cIdx) = coord
+            if (rIdx <= 20_000 && cIdx <= 499) {
+                val targetRowMap = rowMap.getOrPut(rIdx) { mutableMapOf() }
+                if (!targetRowMap.containsKey(cIdx)) {
+                    val linkUrl = hyperlinkMap[coord]
+                    val commentText = commentMap[coord]
+                    targetRowMap[cIdx] = CellData(
+                        value = "",
+                        style = if (linkUrl != null) {
+                            CellStyleInfo(isHyperlink = true, underline = true, textColorArgb = 0xFF1D4ED8.toInt())
+                        } else CellStyleInfo(),
+                        comment = commentText,
+                        hyperlinkUrl = linkUrl
+                    )
+                    if (rIdx > maxRow) maxRow = rIdx
+                    if (cIdx > maxCol) maxCol = cIdx
+                }
+            }
+        }
+
+        // Fallback evaluation for uncached formulas (e.g. generated XLSX/XLTX files without <v>)
+        if (pendingFormulas.isNotEmpty()) {
+            val evalCache = mutableMapOf<Pair<Int, Int>, String>()
+            for ((coord, pair) in pendingFormulas) {
+                val (formula, style) = pair
+                val evaluatedRaw = evaluateFormulaCell(
+                    coord = coord,
+                    formula = formula,
+                    rawValues = rawCellValues,
+                    pendingFormulas = pendingFormulas,
+                    evalCache = evalCache,
+                    visiting = mutableSetOf()
+                )
+                if (!evaluatedRaw.isNullOrEmpty()) {
+                    rawCellValues[coord] = evaluatedRaw
+                    val formatted = if (evaluatedRaw.toDoubleOrNull() != null) {
+                        formatExcelNumber(evaluatedRaw, style.numberFormat)
+                    } else {
+                        evaluatedRaw
+                    }
+                    val targetRowMap = rowMap.getOrPut(coord.first) { mutableMapOf() }
+                    val existing = targetRowMap[coord.second]
+                    if (existing != null) {
+                        targetRowMap[coord.second] = existing.copy(value = formatted)
+                    }
+                }
+            }
+        }
+
+        applyConditionalFormatting(
+            sheetRoot = root,
+            rowMap = rowMap,
+            rawValues = rawCellValues,
+            dxfStyles = stylesResult.dxfStyles,
+            themeColors = themeColors
+        )
+
+        val drawingsResult = parseXlsxDrawings(root, sheetRels, themeColors, entries)
 
         if (maxRow < 0 || maxCol < 0) {
             return SheetData(
@@ -765,7 +984,11 @@ internal object XlsxParser {
                 rowHeightsDp = rowHeightsDp,
                 frozenRowCount = frozenRowCount,
                 frozenColCount = frozenColCount,
-                embeddedImages = embeddedImages
+                embeddedImages = drawingsResult.images,
+                showGridLines = showGridLines,
+                tabColorArgb = tabColorArgb,
+                charts = drawingsResult.charts,
+                textAnnotations = drawingsResult.textAnnotations
             )
         }
 
@@ -799,24 +1022,739 @@ internal object XlsxParser {
             rowHeightsDp = rowHeightsDp,
             frozenRowCount = frozenRowCount,
             frozenColCount = frozenColCount,
-            embeddedImages = embeddedImages
+            embeddedImages = drawingsResult.images,
+            showGridLines = showGridLines,
+            tabColorArgb = tabColorArgb,
+            charts = drawingsResult.charts,
+            textAnnotations = drawingsResult.textAnnotations
         )
     }
 
+    private fun parseSheetHyperlinks(
+        sheetRoot: Element,
+        sheetRels: Map<String, String>
+    ): Map<Pair<Int, Int>, String> {
+        val linksEl = findFirstChildLocal(sheetRoot, "hyperlinks") ?: return emptyMap()
+        val out = mutableMapOf<Pair<Int, Int>, String>()
+        for (hl in findElementsByLocalName(linksEl, "hyperlink")) {
+            val ref = hl.getAttribute("ref").takeIf { it.isNotBlank() } ?: continue
+            val rId = hl.attributeLocalOrNs("id")
+            val target = rId?.let { sheetRels[it] }
+                ?: hl.getAttribute("location").takeIf { it.isNotBlank() }?.let { "#$it" }
+                ?: continue
+            for (coord in expandRangeCoords(ref, maxCells = 100)) {
+                out[coord] = target
+            }
+        }
+        return out
+    }
+
+    private fun parseSheetComments(
+        sheetRels: Map<String, String>,
+        entries: Map<String, ByteArray>
+    ): Map<Pair<Int, Int>, String> {
+        val commentPath = sheetRels.values.firstOrNull { it.contains("comments") && it.endsWith(".xml") }
+            ?: return emptyMap()
+        val bytes = entries[commentPath] ?: return emptyMap()
+        val doc = runCatching { parseXml(bytes) }.getOrNull() ?: return emptyMap()
+        val authors = findElementsByLocalName(doc.documentElement, "author").map { it.textContent.orEmpty().trim() }
+        val out = mutableMapOf<Pair<Int, Int>, String>()
+        for (cEl in findElementsByLocalName(doc.documentElement, "comment")) {
+            val ref = cEl.getAttribute("ref").takeIf { it.isNotBlank() } ?: continue
+            val authorIdx = cEl.getAttribute("authorId").toIntOrNull()
+            val author = authorIdx?.let { authors.getOrNull(it) }?.takeIf { it.isNotBlank() }
+            val textEl = findFirstChildLocal(cEl, "text") ?: continue
+            val body = findElementsByLocalName(textEl, "t").joinToString("") { it.textContent.orEmpty() }.trim()
+            if (body.isNotEmpty()) {
+                val (cIdx, rIdx) = parseCellRef(ref, 0, 0)
+                out[rIdx to cIdx] = if (author != null) "$author: $body" else body
+            }
+        }
+        return out
+    }
+
+    private fun applyConditionalFormatting(
+        sheetRoot: Element,
+        rowMap: LinkedHashMap<Int, MutableMap<Int, CellData>>,
+        rawValues: Map<Pair<Int, Int>, String>,
+        dxfStyles: List<XlsxDxfStyle>,
+        themeColors: List<Int>
+    ) {
+        val cfBlocks = findElementsByLocalName(sheetRoot, "conditionalFormatting")
+        if (cfBlocks.isEmpty()) return
+
+        for (cf in cfBlocks) {
+            val sqref = cf.getAttribute("sqref").trim()
+            if (sqref.isEmpty()) continue
+            val coords = sqref.split(' ').flatMap { part -> expandRangeCoords(part.trim(), maxCells = 2500) }
+            if (coords.isEmpty()) continue
+
+            val rules = findElementsByLocalName(cf, "cfRule")
+                .sortedBy { it.getAttribute("priority").toIntOrNull() ?: Int.MAX_VALUE }
+
+            for (rule in rules) {
+                val type = rule.getAttribute("type")
+                when (type) {
+                    "dataBar" -> {
+                        val dbEl = findFirstChildLocal(rule, "dataBar") ?: continue
+                        val barColor = findFirstChildLocal(dbEl, "color")
+                            ?.let { resolveDrawingOrExcelColor(it, themeColors) }
+                            ?: 0xFF3B82F6.toInt()
+                        val nums = coords.mapNotNull { c -> rawValues[c]?.toDoubleOrNull()?.let { c to it } }
+                        if (nums.isEmpty()) continue
+                        val minV = minOf(0.0, nums.minOf { it.second })
+                        val maxV = nums.maxOf { it.second }.let { if (it <= minV) minV + 1.0 else it }
+                        val span = maxV - minV
+                        for ((coord, num) in nums) {
+                            val cell = rowMap[coord.first]?.get(coord.second) ?: continue
+                            val frac = ((num - minV) / span).toFloat().coerceIn(0.03f, 1f)
+                            rowMap[coord.first]?.set(
+                                coord.second,
+                                cell.copy(style = cell.style.copy(dataBarFraction = frac, dataBarColorArgb = barColor))
+                            )
+                        }
+                    }
+                    "colorScale" -> {
+                        val csEl = findFirstChildLocal(rule, "colorScale") ?: continue
+                        val colors = findElementsByLocalName(csEl, "color")
+                            .mapNotNull { resolveDrawingOrExcelColor(it, themeColors) }
+                        if (colors.size < 2) continue
+                        val nums = coords.mapNotNull { c -> rawValues[c]?.toDoubleOrNull()?.let { c to it } }
+                        if (nums.isEmpty()) continue
+                        val minV = nums.minOf { it.second }
+                        val maxV = nums.maxOf { it.second }
+                        val span = (maxV - minV).takeIf { it > 0.0 } ?: 1.0
+                        for ((coord, num) in nums) {
+                            val cell = rowMap[coord.first]?.get(coord.second) ?: continue
+                            val t = ((num - minV) / span).toFloat().coerceIn(0f, 1f)
+                            val cArgb = if (colors.size >= 3) {
+                                if (t <= 0.5f) interpolateArgb(colors[0], colors[1], t * 2f)
+                                else interpolateArgb(colors[1], colors[2], (t - 0.5f) * 2f)
+                            } else {
+                                interpolateArgb(colors[0], colors[1], t)
+                            }
+                            rowMap[coord.first]?.set(
+                                coord.second,
+                                cell.copy(style = cell.style.copy(backgroundColorArgb = cArgb))
+                            )
+                        }
+                    }
+                    "cellIs", "containsText", "notContainsText", "beginsWith", "endsWith",
+                    "top10", "duplicateValues", "uniqueValues" -> {
+                        val dxfId = rule.getAttribute("dxfId").toIntOrNull() ?: continue
+                        val dxf = dxfStyles.getOrNull(dxfId) ?: continue
+                        val operator = rule.getAttribute("operator")
+                        val formulas = findElementsByLocalName(rule, "formula").map { it.textContent.orEmpty().trim() }
+                        val f1Str = formulas.getOrNull(0)?.removeSurrounding("\"")
+                        val f2Str = formulas.getOrNull(1)?.removeSurrounding("\"")
+                        val f1Num = f1Str?.toDoubleOrNull()
+                        val f2Num = f2Str?.toDoubleOrNull()
+
+                        val topSet: Set<Pair<Int, Int>>? = if (type == "top10") {
+                            val rank = rule.getAttribute("rank").toIntOrNull()?.coerceAtLeast(1) ?: 10
+                            val bottom = rule.getAttribute("bottom").let { it == "1" || it.equals("true", true) }
+                            val nums = coords.mapNotNull { c -> rawValues[c]?.toDoubleOrNull()?.let { c to it } }
+                            val sorted = if (bottom) nums.sortedBy { it.second } else nums.sortedByDescending { it.second }
+                            sorted.take(rank).map { it.first }.toSet()
+                        } else null
+
+                        val freqMap: Map<String, Int>? = if (type == "duplicateValues" || type == "uniqueValues") {
+                            coords.mapNotNull { rawValues[it]?.takeIf { v -> v.isNotEmpty() } }
+                                .groupingBy { it }
+                                .eachCount()
+                        } else null
+
+                        for (coord in coords) {
+                            val cell = rowMap[coord.first]?.get(coord.second) ?: continue
+                            val raw = rawValues[coord] ?: cell.value
+                            val num = raw.toDoubleOrNull()
+                            val matched = when (type) {
+                                "cellIs" -> evaluateCellIsRule(operator, raw, num, f1Str, f1Num, f2Num)
+                                "containsText" -> f1Str != null && raw.contains(f1Str, ignoreCase = true)
+                                "notContainsText" -> f1Str != null && !raw.contains(f1Str, ignoreCase = true)
+                                "beginsWith" -> f1Str != null && raw.startsWith(f1Str, ignoreCase = true)
+                                "endsWith" -> f1Str != null && raw.endsWith(f1Str, ignoreCase = true)
+                                "top10" -> topSet?.contains(coord) == true
+                                "duplicateValues" -> (freqMap?.get(raw) ?: 0) > 1
+                                "uniqueValues" -> (freqMap?.get(raw) ?: 0) == 1
+                                else -> false
+                            }
+                            if (matched) {
+                                val updatedStyle = cell.style.copy(
+                                    backgroundColorArgb = dxf.backgroundColorArgb ?: cell.style.backgroundColorArgb,
+                                    textColorArgb = dxf.textColorArgb ?: cell.style.textColorArgb,
+                                    bold = dxf.bold ?: cell.style.bold,
+                                    italic = dxf.italic ?: cell.style.italic,
+                                    underline = dxf.underline ?: cell.style.underline,
+                                    strikethrough = dxf.strikethrough ?: cell.style.strikethrough
+                                )
+                                rowMap[coord.first]?.set(coord.second, cell.copy(style = updatedStyle))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun evaluateCellIsRule(
+        operator: String,
+        raw: String,
+        num: Double?,
+        f1Str: String?,
+        f1Num: Double?,
+        f2Num: Double?
+    ): Boolean {
+        return when (operator) {
+            "greaterThan" -> num != null && f1Num != null && num > f1Num
+            "lessThan" -> num != null && f1Num != null && num < f1Num
+            "greaterThanOrEqual" -> num != null && f1Num != null && num >= f1Num
+            "lessThanOrEqual" -> num != null && f1Num != null && num <= f1Num
+            "equal" -> if (num != null && f1Num != null) abs(num - f1Num) < 1e-9 else f1Str != null && raw.equals(f1Str, true)
+            "notEqual" -> if (num != null && f1Num != null) abs(num - f1Num) >= 1e-9 else f1Str != null && !raw.equals(f1Str, true)
+            "between" -> num != null && f1Num != null && f2Num != null && num in minOf(f1Num, f2Num)..maxOf(f1Num, f2Num)
+            "notBetween" -> num != null && f1Num != null && f2Num != null && num !in minOf(f1Num, f2Num)..maxOf(f1Num, f2Num)
+            else -> false
+        }
+    }
+
+    private fun interpolateArgb(c1: Int, c2: Int, t: Float): Int {
+        val f = t.coerceIn(0f, 1f)
+        val a = (((c1 ushr 24) and 0xFF) + (((c2 ushr 24) and 0xFF) - ((c1 ushr 24) and 0xFF)) * f).roundToInt()
+        val r = (((c1 ushr 16) and 0xFF) + (((c2 ushr 16) and 0xFF) - ((c1 ushr 16) and 0xFF)) * f).roundToInt()
+        val g = (((c1 ushr 8) and 0xFF) + (((c2 ushr 8) and 0xFF) - ((c1 ushr 8) and 0xFF)) * f).roundToInt()
+        val b = ((c1 and 0xFF) + ((c2 and 0xFF) - (c1 and 0xFF)) * f).roundToInt()
+        return (a shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    private fun expandRangeCoords(ref: String, maxCells: Int = 500): List<Pair<Int, Int>> {
+        val clean = ref.replace("$", "").trim()
+        if (clean.isEmpty()) return emptyList()
+        val parts = clean.split(':')
+        val (c1, r1) = parseCellRef(parts[0], -1, -1)
+        if (c1 < 0 || r1 < 0) return emptyList()
+        if (parts.size == 1) return listOf(r1 to c1)
+        val (c2, r2) = parseCellRef(parts[1], c1, r1)
+        val out = mutableListOf<Pair<Int, Int>>()
+        for (r in minOf(r1, r2)..maxOf(r1, r2)) {
+            for (c in minOf(c1, c2)..maxOf(c1, c2)) {
+                out.add(r to c)
+                if (out.size >= maxCells) return out
+            }
+        }
+        return out
+    }
+
+    // region Formula Evaluator Fallback
+
+    private fun evaluateFormulaCell(
+        coord: Pair<Int, Int>,
+        formula: String,
+        rawValues: Map<Pair<Int, Int>, String>,
+        pendingFormulas: Map<Pair<Int, Int>, Pair<String, CellStyleInfo>>,
+        evalCache: MutableMap<Pair<Int, Int>, String>,
+        visiting: MutableSet<Pair<Int, Int>>
+    ): String? {
+        evalCache[coord]?.let { return it }
+        if (!visiting.add(coord)) return null
+        val result = try {
+            val expr = formula.trim().removePrefix("=")
+            if (expr.isEmpty()) null
+            else evalFormulaExpr(expr, rawValues, pendingFormulas, evalCache, visiting)
+        } catch (_: Exception) {
+            null
+        } finally {
+            visiting.remove(coord)
+        }
+        if (result != null) {
+            evalCache[coord] = result
+        }
+        return result
+    }
+
+    private fun resolveCellRawValue(
+        coord: Pair<Int, Int>,
+        rawValues: Map<Pair<Int, Int>, String>,
+        pendingFormulas: Map<Pair<Int, Int>, Pair<String, CellStyleInfo>>,
+        evalCache: MutableMap<Pair<Int, Int>, String>,
+        visiting: MutableSet<Pair<Int, Int>>
+    ): String {
+        rawValues[coord]?.let { return it }
+        evalCache[coord]?.let { return it }
+        val pending = pendingFormulas[coord] ?: return ""
+        return evaluateFormulaCell(coord, pending.first, rawValues, pendingFormulas, evalCache, visiting) ?: ""
+    }
+
+    private fun evalFormulaExpr(
+        expr: String,
+        rawValues: Map<Pair<Int, Int>, String>,
+        pendingFormulas: Map<Pair<Int, Int>, Pair<String, CellStyleInfo>>,
+        evalCache: MutableMap<Pair<Int, Int>, String>,
+        visiting: MutableSet<Pair<Int, Int>>
+    ): String? {
+        val trimmed = expr.trim()
+        if (trimmed.isEmpty()) return null
+
+        // Unwrap matching outer parentheses
+        val clean = unwrapOuterParens(trimmed)
+
+        // String concatenation (&) at top level
+        val concatParts = splitTopLevelArgs(clean, '&')
+        if (concatParts.size > 1) {
+            val joined = concatParts.joinToString("") { part ->
+                evalFormulaExpr(part, rawValues, pendingFormulas, evalCache, visiting) ?: ""
+            }
+            return joined
+        }
+
+        // Comparison operators at top level
+        for (op in listOf("<=", ">=", "<>", "=", "<", ">")) {
+            val idx = findTopLevelOperator(clean, op)
+            if (idx > 0) {
+                val lhs = evalFormulaExpr(clean.substring(0, idx), rawValues, pendingFormulas, evalCache, visiting) ?: ""
+                val rhs = evalFormulaExpr(clean.substring(idx + op.length), rawValues, pendingFormulas, evalCache, visiting) ?: ""
+                val ln = lhs.toDoubleOrNull()
+                val rn = rhs.toDoubleOrNull()
+                val cmp = if (ln != null && rn != null) ln.compareTo(rn) else lhs.compareTo(rhs, ignoreCase = true)
+                val boolRes = when (op) {
+                    "=" -> if (ln != null && rn != null) abs(ln - rn) < 1e-9 else lhs.equals(rhs, true)
+                    "<>" -> if (ln != null && rn != null) abs(ln - rn) >= 1e-9 else !lhs.equals(rhs, true)
+                    "<" -> cmp < 0
+                    ">" -> cmp > 0
+                    "<=" -> cmp <= 0
+                    ">=" -> cmp >= 0
+                    else -> false
+                }
+                return if (boolRes) "TRUE" else "FALSE"
+            }
+        }
+
+        // Quoted literal
+        if (clean.length >= 2 && clean.first() == '"' && clean.last() == '"') {
+            return clean.substring(1, clean.length - 1).replace("\"\"", "\"")
+        }
+
+        // Boolean literal
+        if (clean.equals("TRUE", true)) return "TRUE"
+        if (clean.equals("FALSE", true)) return "FALSE"
+
+        // Numeric literal
+        clean.toDoubleOrNull()?.let { return formatCleanDouble(it) }
+
+        // Function call NAME(args...)
+        val openParen = clean.indexOf('(')
+        if (openParen > 0 && clean.endsWith(")")) {
+            val fnName = clean.substring(0, openParen).trim().uppercase()
+            if (fnName.all { it.isLetterOrDigit() || it == '.' }) {
+                val inner = clean.substring(openParen + 1, clean.length - 1)
+                return evalFormulaFunction(fnName, inner, rawValues, pendingFormulas, evalCache, visiting)
+            }
+        }
+
+        // Single cell ref (e.g. A1, $B$2)
+        if (clean.matches(CELL_REF_REGEX)) {
+            val (col, row) = parseCellRef(clean.replace("$", ""), -1, -1)
+            if (col >= 0 && row >= 0) {
+                return resolveCellRawValue(row to col, rawValues, pendingFormulas, evalCache, visiting)
+            }
+        }
+
+        // Arithmetic expression (+, -, *, /, ^)
+        return evalArithmetic(clean, rawValues, pendingFormulas, evalCache, visiting)?.let(::formatCleanDouble)
+    }
+
+    private fun evalFormulaFunction(
+        fnName: String,
+        rawArgs: String,
+        rawValues: Map<Pair<Int, Int>, String>,
+        pendingFormulas: Map<Pair<Int, Int>, Pair<String, CellStyleInfo>>,
+        evalCache: MutableMap<Pair<Int, Int>, String>,
+        visiting: MutableSet<Pair<Int, Int>>
+    ): String? {
+        val args = if (rawArgs.isBlank()) emptyList() else splitTopLevelArgs(rawArgs, ',')
+
+        fun collectNumericArgs(argList: List<String>): List<Double> {
+            val out = mutableListOf<Double>()
+            for (arg in argList) {
+                val a = arg.trim()
+                if (a.contains(':') && !a.startsWith("\"")) {
+                    for (coord in expandRangeCoords(a, maxCells = 2000)) {
+                        resolveCellRawValue(coord, rawValues, pendingFormulas, evalCache, visiting)
+                            .toDoubleOrNull()?.let(out::add)
+                    }
+                } else {
+                    evalFormulaExpr(a, rawValues, pendingFormulas, evalCache, visiting)
+                        ?.toDoubleOrNull()?.let(out::add)
+                }
+            }
+            return out
+        }
+
+        fun collectNonEmptyArgs(argList: List<String>): List<String> {
+            val out = mutableListOf<String>()
+            for (arg in argList) {
+                val a = arg.trim()
+                if (a.contains(':') && !a.startsWith("\"")) {
+                    for (coord in expandRangeCoords(a, maxCells = 2000)) {
+                        val v = resolveCellRawValue(coord, rawValues, pendingFormulas, evalCache, visiting)
+                        if (v.isNotEmpty()) out.add(v)
+                    }
+                } else {
+                    val v = evalFormulaExpr(a, rawValues, pendingFormulas, evalCache, visiting)
+                    if (!v.isNullOrEmpty()) out.add(v)
+                }
+            }
+            return out
+        }
+
+        return when (fnName) {
+            "SUM" -> formatCleanDouble(collectNumericArgs(args).sum())
+            "AVERAGE", "AVG" -> {
+                val nums = collectNumericArgs(args)
+                if (nums.isEmpty()) "#DIV/0!" else formatCleanDouble(nums.average())
+            }
+            "MIN" -> collectNumericArgs(args).minOrNull()?.let(::formatCleanDouble) ?: "0"
+            "MAX" -> collectNumericArgs(args).maxOrNull()?.let(::formatCleanDouble) ?: "0"
+            "COUNT" -> collectNumericArgs(args).size.toString()
+            "COUNTA" -> collectNonEmptyArgs(args).size.toString()
+            "PRODUCT" -> {
+                val nums = collectNumericArgs(args)
+                if (nums.isEmpty()) "0" else formatCleanDouble(nums.fold(1.0) { acc, v -> acc * v })
+            }
+            "ABS" -> collectNumericArgs(args.take(1)).firstOrNull()?.let { formatCleanDouble(abs(it)) }
+            "SQRT" -> collectNumericArgs(args.take(1)).firstOrNull()?.let {
+                if (it < 0) "#NUM!" else formatCleanDouble(sqrt(it))
+            }
+            "INT" -> collectNumericArgs(args.take(1)).firstOrNull()?.let { formatCleanDouble(floor(it)) }
+            "POWER" -> {
+                val nums = collectNumericArgs(args.take(2))
+                if (nums.size == 2) formatCleanDouble(nums[0].pow(nums[1])) else null
+            }
+            "MOD" -> {
+                val nums = collectNumericArgs(args.take(2))
+                if (nums.size == 2 && nums[1] != 0.0) formatCleanDouble(nums[0] % nums[1]) else "#DIV/0!"
+            }
+            "ROUND", "ROUNDUP", "ROUNDDOWN" -> {
+                val nums = collectNumericArgs(args.take(2))
+                val valNum = nums.getOrNull(0) ?: return null
+                val digits = nums.getOrNull(1)?.roundToInt() ?: 0
+                val factor = 10.0.pow(digits.toDouble())
+                val rounded = when (fnName) {
+                    "ROUNDUP" -> if (valNum >= 0) kotlin.math.ceil(valNum * factor) / factor else floor(valNum * factor) / factor
+                    "ROUNDDOWN" -> kotlin.math.truncate(valNum * factor) / factor
+                    else -> kotlin.math.round(valNum * factor) / factor
+                }
+                formatCleanDouble(rounded)
+            }
+            "IF" -> {
+                if (args.size < 2) return null
+                val cond = evalFormulaExpr(args[0], rawValues, pendingFormulas, evalCache, visiting)
+                val truthy = cond.equals("TRUE", true) || ((cond?.toDoubleOrNull() ?: 0.0) != 0.0)
+                if (truthy) evalFormulaExpr(args[1], rawValues, pendingFormulas, evalCache, visiting)
+                else args.getOrNull(2)?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) } ?: "FALSE"
+            }
+            "IFERROR" -> {
+                if (args.size < 2) return null
+                val primary = evalFormulaExpr(args[0], rawValues, pendingFormulas, evalCache, visiting)
+                if (primary == null || primary.startsWith("#")) {
+                    evalFormulaExpr(args[1], rawValues, pendingFormulas, evalCache, visiting)
+                } else primary
+            }
+            "AND" -> {
+                val ok = args.all { a ->
+                    val r = evalFormulaExpr(a, rawValues, pendingFormulas, evalCache, visiting)
+                    r.equals("TRUE", true) || ((r?.toDoubleOrNull() ?: 0.0) != 0.0)
+                }
+                if (ok) "TRUE" else "FALSE"
+            }
+            "OR" -> {
+                val ok = args.any { a ->
+                    val r = evalFormulaExpr(a, rawValues, pendingFormulas, evalCache, visiting)
+                    r.equals("TRUE", true) || ((r?.toDoubleOrNull() ?: 0.0) != 0.0)
+                }
+                if (ok) "TRUE" else "FALSE"
+            }
+            "NOT" -> {
+                val r = args.firstOrNull()?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) }
+                val truthy = r.equals("TRUE", true) || ((r?.toDoubleOrNull() ?: 0.0) != 0.0)
+                if (!truthy) "TRUE" else "FALSE"
+            }
+            "CONCAT", "CONCATENATE" -> collectNonEmptyArgs(args).joinToString("")
+            "LEN" -> (args.firstOrNull()?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) }?.length ?: 0).toString()
+            "UPPER" -> args.firstOrNull()?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) }?.uppercase(Locale.US)
+            "LOWER" -> args.firstOrNull()?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) }?.lowercase(Locale.US)
+            "TRIM" -> args.firstOrNull()?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) }?.trim()?.replace(WHITESPACE_COLLAPSE_REGEX, " ")
+            "LEFT" -> {
+                val s = args.getOrNull(0)?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) } ?: return null
+                val n = args.getOrNull(1)?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting)?.toIntOrNull() } ?: 1
+                s.take(n.coerceAtLeast(0))
+            }
+            "RIGHT" -> {
+                val s = args.getOrNull(0)?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting) } ?: return null
+                val n = args.getOrNull(1)?.let { evalFormulaExpr(it, rawValues, pendingFormulas, evalCache, visiting)?.toIntOrNull() } ?: 1
+                s.takeLast(n.coerceAtLeast(0))
+            }
+            "TODAY" -> {
+                val days = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.of(1899, 12, 30), LocalDate.now())
+                days.toString()
+            }
+            "NOW" -> {
+                val days = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.of(1899, 12, 30), LocalDate.now())
+                val sec = LocalTime.now().toSecondOfDay() / 86400.0
+                formatCleanDouble(days + sec)
+            }
+            "COUNTIF", "SUMIF" -> {
+                if (args.size < 2) return null
+                val rangeCoords = expandRangeCoords(args[0].trim(), maxCells = 2000)
+                val criteriaRaw = evalFormulaExpr(args[1], rawValues, pendingFormulas, evalCache, visiting) ?: ""
+                val sumCoords = args.getOrNull(2)?.let { expandRangeCoords(it.trim(), maxCells = 2000) } ?: rangeCoords
+                var count = 0
+                var sum = 0.0
+                rangeCoords.forEachIndexed { idx, c ->
+                    val cellVal = resolveCellRawValue(c, rawValues, pendingFormulas, evalCache, visiting)
+                    if (matchesExcelCriteria(cellVal, criteriaRaw)) {
+                        count++
+                        val targetC = sumCoords.getOrNull(idx) ?: c
+                        resolveCellRawValue(targetC, rawValues, pendingFormulas, evalCache, visiting)
+                            .toDoubleOrNull()?.let { sum += it }
+                    }
+                }
+                if (fnName == "COUNTIF") count.toString() else formatCleanDouble(sum)
+            }
+            else -> null
+        }
+    }
+
+    private fun matchesExcelCriteria(value: String, criteria: String): Boolean {
+        val vNum = value.toDoubleOrNull()
+        val (op, target) = when {
+            criteria.startsWith(">=") -> ">=" to criteria.substring(2)
+            criteria.startsWith("<=") -> "<=" to criteria.substring(2)
+            criteria.startsWith("<>") -> "<>" to criteria.substring(2)
+            criteria.startsWith(">") -> ">" to criteria.substring(1)
+            criteria.startsWith("<") -> "<" to criteria.substring(1)
+            criteria.startsWith("=") -> "=" to criteria.substring(1)
+            else -> "=" to criteria
+        }
+        val tNum = target.toDoubleOrNull()
+        return if (vNum != null && tNum != null) {
+            when (op) {
+                ">" -> vNum > tNum
+                "<" -> vNum < tNum
+                ">=" -> vNum >= tNum
+                "<=" -> vNum <= tNum
+                "<>" -> abs(vNum - tNum) >= 1e-9
+                else -> abs(vNum - tNum) < 1e-9
+            }
+        } else {
+            when (op) {
+                "<>" -> !value.equals(target, ignoreCase = true)
+                "=" -> value.equals(target, ignoreCase = true)
+                else -> false
+            }
+        }
+    }
+
+    private fun evalArithmetic(
+        expr: String,
+        rawValues: Map<Pair<Int, Int>, String>,
+        pendingFormulas: Map<Pair<Int, Int>, Pair<String, CellStyleInfo>>,
+        evalCache: MutableMap<Pair<Int, Int>, String>,
+        visiting: MutableSet<Pair<Int, Int>>
+    ): Double? {
+        val s = expr.replace(" ", "")
+        var pos = 0
+
+        lateinit var parseExpressionFn: () -> Double?
+
+        fun parsePrimary(): Double? {
+            if (pos >= s.length) return null
+            if (s[pos] == '(') {
+                pos++
+                val inner = parseExpressionFn() ?: return null
+                if (pos >= s.length || s[pos] != ')') return null
+                pos++
+                return inner
+            }
+            val start = pos
+            var parenDepth = 0
+            while (pos < s.length) {
+                val ch = s[pos]
+                if (ch == '(') parenDepth++
+                else if (ch == ')') {
+                    if (parenDepth == 0) break
+                    parenDepth--
+                } else if (parenDepth == 0 && (ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '^' || ch == '%')) {
+                    break
+                }
+                pos++
+            }
+            val token = s.substring(start, pos)
+            if (token.isEmpty()) return null
+            return evalFormulaExpr(token, rawValues, pendingFormulas, evalCache, visiting)?.toDoubleOrNull()
+        }
+
+        fun parsePower(): Double? {
+            var left = parsePrimary() ?: return null
+            while (pos < s.length && s[pos] == '^') {
+                pos++
+                val right = parsePower() ?: return null
+                left = left.pow(right)
+            }
+            return left
+        }
+
+        fun parseFactor(): Double? {
+            if (pos < s.length && (s[pos] == '+' || s[pos] == '-')) {
+                val sign = if (s[pos++] == '-') -1.0 else 1.0
+                val inner = parseFactor() ?: return null
+                return sign * inner
+            }
+            var v = parsePower() ?: return null
+            while (pos < s.length && s[pos] == '%') {
+                pos++
+                v /= 100.0
+            }
+            return v
+        }
+
+        fun parseTerm(): Double? {
+            var left = parseFactor() ?: return null
+            while (pos < s.length && (s[pos] == '*' || s[pos] == '/')) {
+                val op = s[pos++]
+                val right = parseFactor() ?: return null
+                left = if (op == '*') left * right else {
+                    if (right == 0.0) return null else left / right
+                }
+            }
+            return left
+        }
+
+        parseExpressionFn = {
+            val left = parseTerm()
+            if (left != null) {
+                var acc: Double = left
+                var ok = true
+                while (pos < s.length && (s[pos] == '+' || s[pos] == '-')) {
+                    val op = s[pos++]
+                    val right = parseTerm()
+                    if (right == null) {
+                        ok = false
+                        break
+                    }
+                    acc = if (op == '+') acc + right else acc - right
+                }
+                if (ok) acc else null
+            } else {
+                null
+            }
+        }
+
+        val value = parseExpressionFn()
+        return if (pos == s.length) value else null
+    }
+
+    private fun unwrapOuterParens(s: String): String {
+        var cur = s.trim()
+        while (cur.startsWith("(") && cur.endsWith(")")) {
+            var depth = 0
+            var inQuotes = false
+            var wrapsAll = true
+            for (i in cur.indices) {
+                val ch = cur[i]
+                if (ch == '"') inQuotes = !inQuotes
+                if (!inQuotes) {
+                    if (ch == '(') depth++
+                    else if (ch == ')') {
+                        depth--
+                        if (depth == 0 && i < cur.lastIndex) {
+                            wrapsAll = false
+                            break
+                        }
+                    }
+                }
+            }
+            if (wrapsAll && depth == 0) cur = cur.substring(1, cur.length - 1).trim()
+            else break
+        }
+        return cur
+    }
+
+    private fun splitTopLevelArgs(input: String, delimiter: Char): List<String> {
+        val out = mutableListOf<String>()
+        var depth = 0
+        var inQuotes = false
+        var start = 0
+        for (i in input.indices) {
+            val ch = input[i]
+            if (ch == '"') inQuotes = !inQuotes
+            if (!inQuotes) {
+                when (ch) {
+                    '(' -> depth++
+                    ')' -> if (depth > 0) depth--
+                    delimiter -> if (depth == 0) {
+                        out.add(input.substring(start, i))
+                        start = i + 1
+                    }
+                }
+            }
+        }
+        out.add(input.substring(start))
+        return out
+    }
+
+    private fun findTopLevelOperator(input: String, op: String): Int {
+        var depth = 0
+        var inQuotes = false
+        for (i in 0..(input.length - op.length)) {
+            val ch = input[i]
+            if (ch == '"') inQuotes = !inQuotes
+            if (!inQuotes) {
+                if (ch == '(') depth++
+                else if (ch == ')') depth--
+                else if (depth == 0 && input.startsWith(op, startIndex = i)) {
+                    // Avoid matching single '<' or '>' when part of '<=', '>=', '<>'
+                    if (op.length == 1 && (op == "<" || op == ">") && i + 1 < input.length) {
+                        val next = input[i + 1]
+                        if (next == '=' || next == '>') continue
+                    }
+                    return i
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun formatCleanDouble(v: Double): String {
+        if (v.isNaN() || v.isInfinite()) return "#NUM!"
+        val longVal = v.toLong()
+        return if (abs(v - longVal) < 1e-10 && abs(v) < 1e15) {
+            longVal.toString()
+        } else {
+            String.format(Locale.US, "%.10g", v).trimEnd('0').trimEnd('.')
+        }
+    }
+
+    // endregion
+
     private fun parseXlsxDrawings(
         sheetRoot: Element,
-        sheetPath: String,
+        sheetRels: Map<String, String>,
+        themeColors: List<Int>,
         entries: Map<String, ByteArray>
-    ): List<SheetImage> {
+    ): XlsxDrawingsResult {
         val drawingEls = findElementsByLocalName(sheetRoot, "drawing")
-        if (drawingEls.isEmpty()) return emptyList()
-        val sheetDir = sheetPath.substringBeforeLast('/', "xl/worksheets")
-        val sheetRels = entries[partRelsPath(sheetPath)]
-            ?.let { parseRelationships(it, baseDir = sheetDir) }
-            .orEmpty()
-        if (sheetRels.isEmpty()) return emptyList()
+        if (drawingEls.isEmpty() || sheetRels.isEmpty()) return XlsxDrawingsResult()
+
+        val themeMap = buildMap {
+            val names = listOf("dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6")
+            names.forEachIndexed { idx, n -> themeColors.getOrNull(idx)?.let { put(n, it) } }
+        }
 
         val images = mutableListOf<SheetImage>()
+        val charts = mutableListOf<SheetChart>()
+        val annotations = mutableListOf<String>()
+
         for (drawingEl in drawingEls) {
             val rId = drawingEl.attributeLocalOrNs("id") ?: continue
             val drawingPath = sheetRels[rId] ?: continue
@@ -828,7 +1766,8 @@ internal object XlsxParser {
                 .orEmpty()
 
             val anchors = findElementsByLocalName(drawingDoc.documentElement, "twoCellAnchor") +
-                findElementsByLocalName(drawingDoc.documentElement, "oneCellAnchor")
+                findElementsByLocalName(drawingDoc.documentElement, "oneCellAnchor") +
+                findElementsByLocalName(drawingDoc.documentElement, "absoluteAnchor")
             for (anchor in anchors) {
                 val fromEl = findFirstChildLocal(anchor, "from")
                 val toEl = findFirstChildLocal(anchor, "to")
@@ -841,6 +1780,22 @@ internal object XlsxParser {
                 val rowSpan = if (toRow != null) (toRow - row + 1).coerceAtLeast(1) else 1
                 val widthDp = extEl?.getAttribute("cx")?.toFloatOrNull()?.div(9_525f)?.coerceIn(24f, 600f)
                 val heightDp = extEl?.getAttribute("cy")?.toFloatOrNull()?.div(9_525f)?.coerceIn(24f, 600f)
+
+                val chartRef = findElementsByLocalName(anchor, "chart").firstOrNull()
+                if (chartRef != null) {
+                    val cRelId = chartRef.attributeLocalOrNs("id")
+                    val chartPath = cRelId?.let { drawingRels[it] }
+                    val chartBytes = chartPath?.let { entries[it] }
+                    chartBytes?.let { parseDrawingChartXml(it, themeMap, DEFAULT_CLR_MAP) }?.let(charts::add)
+                }
+
+                for (sp in findElementsByLocalName(anchor, "sp")) {
+                    val txBody = findFirstChildLocal(sp, "txBody") ?: continue
+                    val txt = findElementsByLocalName(txBody, "t")
+                        .joinToString("") { it.textContent.orEmpty() }
+                        .trim()
+                    if (txt.isNotEmpty()) annotations.add(txt)
+                }
 
                 val blip = findElementsByLocalName(anchor, "blip").firstOrNull() ?: continue
                 val imgRelId = blip.attributeLocalOrNs("embed") ?: blip.attributeLocalOrNs("link") ?: continue
@@ -859,7 +1814,7 @@ internal object XlsxParser {
                 )
             }
         }
-        return images
+        return XlsxDrawingsResult(images = images, charts = charts, textAnnotations = annotations)
     }
 
     private fun parseCellRef(ref: String, fallbackCol: Int, fallbackRow: Int): Pair<Int, Int> {

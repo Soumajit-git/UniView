@@ -22,6 +22,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -176,8 +177,9 @@ private fun WordBlockItem(
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             } ?: Modifier
             val fallbackInk = block.backgroundColorArgb?.let { contrastingTextColor(it) } ?: defaultInkColor
+            val annotated = remember(block.spans) { buildRichAnnotatedString(block.spans) }
             Text(
-                text = buildRichAnnotatedString(block.spans),
+                text = annotated,
                 style = MaterialTheme.typography.titleLarge.copy(
                     fontSize = baseSize,
                     lineHeight = baseSize * 1.3f,
@@ -254,8 +256,9 @@ private fun WordBlockItem(
                             .padding(end = 6.dp)
                     )
                 }
+                val annotated = remember(block.spans) { buildRichAnnotatedString(block.spans) }
                 Text(
-                    text = buildRichAnnotatedString(block.spans),
+                    text = annotated,
                     style = MaterialTheme.typography.bodyLarge.copy(
                         fontSize = 15.sp,
                         lineHeight = lineHeightSp,
@@ -282,9 +285,13 @@ private fun WordBlockItem(
         }
 
         is WordBlock.Table -> {
+            val maxCols = block.rows.maxOfOrNull { row ->
+                row.cells.sumOf { it.colSpan.coerceAtLeast(1) }
+            } ?: 1
             EmbeddedRichTableCard(
                 rows = block.rows,
                 columnWidthsPt = block.columnWidthsPt,
+                fitToContainerWidth = maxCols <= 6,
                 modifier = Modifier.padding(vertical = 6.dp)
             )
         }

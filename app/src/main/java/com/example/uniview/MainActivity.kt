@@ -121,6 +121,7 @@ private fun UniViewApp(
 
     val recentDocuments by homeViewModel.recentDocuments.collectAsStateWithLifecycle()
     val isValidating by homeViewModel.isValidating.collectAsStateWithLifecycle()
+    val unavailableUris by homeViewModel.unavailableUris.collectAsStateWithLifecycle()
     val viewerUiState by viewerViewModel.uiState.collectAsStateWithLifecycle()
 
     var activeDocument by rememberSaveable(stateSaver = RecentDocumentSaver) {
@@ -195,6 +196,13 @@ private fun UniViewApp(
                 },
                 onRemoveDocument = { doc ->
                     homeViewModel.removeFromRecent(doc.uriString)
+                },
+                unavailableUris = unavailableUris,
+                onClearUnavailable = {
+                    homeViewModel.clearUnavailable()
+                },
+                onClearAll = {
+                    homeViewModel.clearAllRecent()
                 }
             )
         } else {

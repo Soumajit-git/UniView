@@ -47,6 +47,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
@@ -58,6 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -88,9 +90,13 @@ fun HomeScreen(
     onPickDocument: () -> Unit,
     onDocumentClick: (RecentDocument) -> Unit,
     onRemoveDocument: (RecentDocument) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    unavailableUris: Set<String> = emptySet(),
+    onClearUnavailable: () -> Unit = {},
+    onClearAll: () -> Unit = {}
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    var topMenuExpanded by remember { mutableStateOf(false) }
 
     AmbientGlassBackground(modifier = modifier) {
         Scaffold(
@@ -108,6 +114,40 @@ fun HomeScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                        },
+                        actions = {
+                            if (recentDocuments.isNotEmpty()) {
+                                Box {
+                                    IconButton(onClick = { topMenuExpanded = true }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MoreVert,
+                                            contentDescription = "Recent files options",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = topMenuExpanded,
+                                        onDismissRequest = { topMenuExpanded = false }
+                                    ) {
+                                        if (unavailableUris.isNotEmpty()) {
+                                            DropdownMenuItem(
+                                                text = { Text("Clear unavailable (${unavailableUris.size})") },
+                                                onClick = {
+                                                    topMenuExpanded = false
+                                                    onClearUnavailable()
+                                                }
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Clear all recent") },
+                                            onClick = {
+                                                topMenuExpanded = false
+                                                onClearAll()
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = Color.Transparent,
@@ -173,14 +213,20 @@ fun HomeScreen(
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 item(key = "section_header") {
-                                    RecentFilesSectionHeader(count = recentDocuments.size)
+                                    RecentFilesSectionHeader(
+                                        count = recentDocuments.size,
+                                        unavailableCount = recentDocuments.count { it.uriString in unavailableUris },
+                                        onClearUnavailable = onClearUnavailable
+                                    )
                                 }
                                 items(
                                     items = recentDocuments,
-                                    key = { it.uriString }
+                                    key = { it.uriString },
+                                    contentType = { "recent_doc" }
                                 ) { doc ->
                                     SwipeableRecentDocumentItem(
                                         document = doc,
+                                        isUnavailable = doc.uriString in unavailableUris,
                                         onClick = { onDocumentClick(doc) },
                                         onRemove = { onRemoveDocument(doc) },
                                         modifier = Modifier.animateItem()
@@ -211,10 +257,12 @@ fun HomeScreen(
                             ) {
                                 items(
                                     items = recentDocuments,
-                                    key = { it.uriString }
+                                    key = { it.uriString },
+                                    contentType = { "recent_card" }
                                 ) { doc ->
                                     RecentDocumentCard(
                                         document = doc,
+                                        isUnavailable = doc.uriString in unavailableUris,
                                         onClick = { onDocumentClick(doc) },
                                         onRemove = { onRemoveDocument(doc) },
                                         modifier = Modifier.animateItem()
@@ -239,7 +287,11 @@ fun HomeScreen(
 }
 
 @Composable
-private fun RecentFilesSectionHeader(count: Int) {
+private fun RecentFilesSectionHeader(
+    count: Int,
+    unavailableCount: Int = 0,
+    onClearUnavailable: () -> Unit = {}
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -252,17 +304,35 @@ private fun RecentFilesSectionHeader(count: Int) {
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Text(
-            text = "$count",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (unavailableCount > 0) {
+                TextButton(
+                    onClick = onClearUnavailable,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text(
+                        text = "Clear unavailable",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+            Text(
+                text = "$count",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
 @Composable
 private fun SwipeableRecentDocumentItem(
     document: RecentDocument,
+    isUnavailable: Boolean = false,
     onClick: () -> Unit,
     onRemove: () -> Unit,
     modifier: Modifier = Modifier
@@ -319,6 +389,7 @@ private fun SwipeableRecentDocumentItem(
     ) {
         RecentDocumentCard(
             document = document,
+            isUnavailable = isUnavailable,
             onClick = onClick,
             onRemove = onRemove
         )
@@ -330,7 +401,8 @@ private fun RecentDocumentCard(
     document: RecentDocument,
     onClick: () -> Unit,
     onRemove: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isUnavailable: Boolean = false
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -347,13 +419,16 @@ private fun RecentDocumentCard(
         ) {
             FileTypeBadge(
                 format = document.format,
-                extensionFallback = document.extension
+                extensionFallback = document.extension,
+                modifier = if (isUnavailable) Modifier.alpha(0.65f) else Modifier
             )
 
             Spacer(modifier = Modifier.width(14.dp))
 
             Column(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (isUnavailable) Modifier.alpha(0.75f) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
@@ -373,6 +448,14 @@ private fun RecentDocumentCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (isUnavailable) {
+                    Text(
+                        text = "Unavailable",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1
+                    )
+                }
             }
 
             Box {

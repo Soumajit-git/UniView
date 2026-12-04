@@ -65,12 +65,31 @@ enum class DocumentFormat(
         mimeTypes = listOf("application/msword"),
         category = BadgeCategory.WORD
     ),
+    DOT(
+        extension = "dot",
+        badgeLabel = "DOT",
+        displayTypeName = "Microsoft Word 97-2003 Template",
+        primaryMimeType = "application/msword",
+        mimeTypes = listOf("application/msword-template"),
+        category = BadgeCategory.WORD
+    ),
     DOCX(
         extension = "docx",
         badgeLabel = "DOCX",
         displayTypeName = "Microsoft Word Document",
         primaryMimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         mimeTypes = listOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        category = BadgeCategory.WORD
+    ),
+    DOCM(
+        extension = "docm",
+        badgeLabel = "DOCM",
+        displayTypeName = "Word Macro-Enabled Document",
+        primaryMimeType = "application/vnd.ms-word.document.macroEnabled.12",
+        mimeTypes = listOf(
+            "application/vnd.ms-word.document.macroEnabled.12",
+            "application/vnd.ms-word.document.macroenabled.12"
+        ),
         category = BadgeCategory.WORD
     ),
     DOTX(
@@ -81,12 +100,31 @@ enum class DocumentFormat(
         mimeTypes = listOf("application/vnd.openxmlformats-officedocument.wordprocessingml.template"),
         category = BadgeCategory.WORD
     ),
+    DOTM(
+        extension = "dotm",
+        badgeLabel = "DOTM",
+        displayTypeName = "Word Macro-Enabled Template",
+        primaryMimeType = "application/vnd.ms-word.template.macroEnabled.12",
+        mimeTypes = listOf(
+            "application/vnd.ms-word.template.macroEnabled.12",
+            "application/vnd.ms-word.template.macroenabled.12"
+        ),
+        category = BadgeCategory.WORD
+    ),
     ODT(
         extension = "odt",
         badgeLabel = "ODT",
         displayTypeName = "OpenDocument Text",
         primaryMimeType = "application/vnd.oasis.opendocument.text",
         mimeTypes = listOf("application/vnd.oasis.opendocument.text"),
+        category = BadgeCategory.WORD
+    ),
+    OTT(
+        extension = "ott",
+        badgeLabel = "OTT",
+        displayTypeName = "OpenDocument Text Template",
+        primaryMimeType = "application/vnd.oasis.opendocument.text-template",
+        mimeTypes = listOf("application/vnd.oasis.opendocument.text-template"),
         category = BadgeCategory.WORD
     ),
     RTF(
@@ -105,6 +143,14 @@ enum class DocumentFormat(
         displayTypeName = "Microsoft Excel 97-2003",
         primaryMimeType = "application/vnd.ms-excel",
         mimeTypes = listOf("application/vnd.ms-excel"),
+        category = BadgeCategory.SPREADSHEET
+    ),
+    XLT(
+        extension = "xlt",
+        badgeLabel = "XLT",
+        displayTypeName = "Microsoft Excel 97-2003 Template",
+        primaryMimeType = "application/vnd.ms-excel",
+        mimeTypes = listOf("application/vnd.ms-excel-template"),
         category = BadgeCategory.SPREADSHEET
     ),
     XLSX(
@@ -126,12 +172,39 @@ enum class DocumentFormat(
         ),
         category = BadgeCategory.SPREADSHEET
     ),
+    XLTX(
+        extension = "xltx",
+        badgeLabel = "XLTX",
+        displayTypeName = "Microsoft Excel Template",
+        primaryMimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        mimeTypes = listOf("application/vnd.openxmlformats-officedocument.spreadsheetml.template"),
+        category = BadgeCategory.SPREADSHEET
+    ),
+    XLTM(
+        extension = "xltm",
+        badgeLabel = "XLTM",
+        displayTypeName = "Excel Macro-Enabled Template",
+        primaryMimeType = "application/vnd.ms-excel.template.macroEnabled.12",
+        mimeTypes = listOf(
+            "application/vnd.ms-excel.template.macroEnabled.12",
+            "application/vnd.ms-excel.template.macroenabled.12"
+        ),
+        category = BadgeCategory.SPREADSHEET
+    ),
     ODS(
         extension = "ods",
         badgeLabel = "ODS",
         displayTypeName = "OpenDocument Spreadsheet",
         primaryMimeType = "application/vnd.oasis.opendocument.spreadsheet",
         mimeTypes = listOf("application/vnd.oasis.opendocument.spreadsheet"),
+        category = BadgeCategory.SPREADSHEET
+    ),
+    OTS(
+        extension = "ots",
+        badgeLabel = "OTS",
+        displayTypeName = "OpenDocument Spreadsheet Template",
+        primaryMimeType = "application/vnd.oasis.opendocument.spreadsheet-template",
+        mimeTypes = listOf("application/vnd.oasis.opendocument.spreadsheet-template"),
         category = BadgeCategory.SPREADSHEET
     ),
     CSV(
@@ -160,12 +233,31 @@ enum class DocumentFormat(
         mimeTypes = listOf("application/vnd.ms-powerpoint"),
         category = BadgeCategory.PRESENTATION
     ),
+    POT(
+        extension = "pot",
+        badgeLabel = "POT",
+        displayTypeName = "Microsoft PowerPoint 97-2003 Template",
+        primaryMimeType = "application/vnd.ms-powerpoint",
+        mimeTypes = listOf("application/vnd.ms-powerpoint-template"),
+        category = BadgeCategory.PRESENTATION
+    ),
     PPTX(
         extension = "pptx",
         badgeLabel = "PPTX",
         displayTypeName = "Microsoft PowerPoint Presentation",
         primaryMimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         mimeTypes = listOf("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        category = BadgeCategory.PRESENTATION
+    ),
+    PPTM(
+        extension = "pptm",
+        badgeLabel = "PPTM",
+        displayTypeName = "PowerPoint Macro-Enabled Presentation",
+        primaryMimeType = "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+        mimeTypes = listOf(
+            "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+            "application/vnd.ms-powerpoint.presentation.macroenabled.12"
+        ),
         category = BadgeCategory.PRESENTATION
     ),
     PPSX(
@@ -176,12 +268,50 @@ enum class DocumentFormat(
         mimeTypes = listOf("application/vnd.openxmlformats-officedocument.presentationml.slideshow"),
         category = BadgeCategory.PRESENTATION
     ),
+    PPSM(
+        extension = "ppsm",
+        badgeLabel = "PPSM",
+        displayTypeName = "PowerPoint Macro-Enabled Show",
+        primaryMimeType = "application/vnd.ms-powerpoint.slideshow.macroEnabled.12",
+        mimeTypes = listOf(
+            "application/vnd.ms-powerpoint.slideshow.macroEnabled.12",
+            "application/vnd.ms-powerpoint.slideshow.macroenabled.12"
+        ),
+        category = BadgeCategory.PRESENTATION
+    ),
+    POTX(
+        extension = "potx",
+        badgeLabel = "POTX",
+        displayTypeName = "Microsoft PowerPoint Template",
+        primaryMimeType = "application/vnd.openxmlformats-officedocument.presentationml.template",
+        mimeTypes = listOf("application/vnd.openxmlformats-officedocument.presentationml.template"),
+        category = BadgeCategory.PRESENTATION
+    ),
+    POTM(
+        extension = "potm",
+        badgeLabel = "POTM",
+        displayTypeName = "PowerPoint Macro-Enabled Template",
+        primaryMimeType = "application/vnd.ms-powerpoint.template.macroEnabled.12",
+        mimeTypes = listOf(
+            "application/vnd.ms-powerpoint.template.macroEnabled.12",
+            "application/vnd.ms-powerpoint.template.macroenabled.12"
+        ),
+        category = BadgeCategory.PRESENTATION
+    ),
     ODP(
         extension = "odp",
         badgeLabel = "ODP",
         displayTypeName = "OpenDocument Presentation",
         primaryMimeType = "application/vnd.oasis.opendocument.presentation",
         mimeTypes = listOf("application/vnd.oasis.opendocument.presentation"),
+        category = BadgeCategory.PRESENTATION
+    ),
+    OTP(
+        extension = "otp",
+        badgeLabel = "OTP",
+        displayTypeName = "OpenDocument Presentation Template",
+        primaryMimeType = "application/vnd.oasis.opendocument.presentation-template",
+        mimeTypes = listOf("application/vnd.oasis.opendocument.presentation-template"),
         category = BadgeCategory.PRESENTATION
     ),
 
@@ -248,16 +378,27 @@ enum class DocumentFormat(
             "application/pdf",
             "application/msword",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.ms-word.document.macroEnabled.12",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+            "application/vnd.ms-word.template.macroEnabled.12",
             "application/vnd.ms-powerpoint",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
             "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+            "application/vnd.ms-powerpoint.slideshow.macroEnabled.12",
+            "application/vnd.openxmlformats-officedocument.presentationml.template",
+            "application/vnd.ms-powerpoint.template.macroEnabled.12",
             "application/vnd.ms-excel",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "application/vnd.ms-excel.sheet.macroEnabled.12",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+            "application/vnd.ms-excel.template.macroEnabled.12",
             "application/vnd.oasis.opendocument.text",
+            "application/vnd.oasis.opendocument.text-template",
             "application/vnd.oasis.opendocument.spreadsheet",
+            "application/vnd.oasis.opendocument.spreadsheet-template",
             "application/vnd.oasis.opendocument.presentation",
+            "application/vnd.oasis.opendocument.presentation-template",
             "application/epub+zip",
             "application/vnd.ms-xpsdocument",
             "application/oxps",
