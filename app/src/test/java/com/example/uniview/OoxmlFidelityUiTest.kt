@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -31,6 +32,7 @@ import com.example.uniview.model.SheetImage
 import com.example.uniview.model.SlideAnimationEffect
 import com.example.uniview.model.SlideData
 import com.example.uniview.model.SlideElement
+import com.example.uniview.model.SlideInteractiveTrigger
 import com.example.uniview.model.SlideParagraph
 import com.example.uniview.model.SlideTransitionType
 import com.example.uniview.model.SlideVerticalAlign
@@ -620,5 +622,170 @@ class OoxmlFidelityUiTest {
         composeRule.onAllNodesWithText("First Slide Bullet").onLast().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Slide 1 of 2").assertIsDisplayed()
+    }
+
+    @Test
+    fun portraitPosterSwitchesInteractivePanelsWithoutOverlapping() {
+        val doc = RenderedDocument.Presentation(
+            slides = listOf(
+                SlideData(
+                    slideNumber = 1,
+                    widthPt = 2383.875f,
+                    heightPt = 3344.875f,
+                    backgroundColorArgb = 0xFF0A192F.toInt(),
+                    elements = listOf(
+                        SlideElement.TextShape(
+                            spId = "6",
+                            xRatio = -0.99f,
+                            yRatio = 0.09f,
+                            wRatio = 1.37f,
+                            hRatio = 0.81f,
+                            customSvgPathData = "M 500 0 A 500 500 0 1 1 500 1000 A 500 500 0 1 1 500 0 Z M 500 228 A 272 272 0 1 0 500 772 A 272 272 0 1 0 500 228 Z",
+                            paragraphs = emptyList()
+                        ),
+                        SlideElement.TextShape(
+                            spId = "16",
+                            xRatio = 0.04f,
+                            yRatio = 0.24f,
+                            wRatio = 0.24f,
+                            hRatio = 0.04f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("ABSTRACT", fontSizeSp = 80f, textColorArgb = 0xFFFFFFFF.toInt())))
+                            )
+                        ),
+                        SlideElement.TextShape(
+                            spId = "17",
+                            xRatio = 0.05f,
+                            yRatio = 0.31f,
+                            wRatio = 0.24f,
+                            hRatio = 0.04f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("INTRODUCTION", fontSizeSp = 80f, textColorArgb = 0xFFFFFFFF.toInt())))
+                            )
+                        ),
+                        SlideElement.TextShape(
+                            spId = "3",
+                            xRatio = 0.40f,
+                            yRatio = 0.26f,
+                            wRatio = 0.58f,
+                            hRatio = 0.49f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("First Panel Content", fontSizeSp = 72f, textColorArgb = 0xFFAFEBFF.toInt())))
+                            )
+                        ),
+                        SlideElement.TextShape(
+                            spId = "35",
+                            xRatio = 0.40f,
+                            yRatio = 0.26f,
+                            wRatio = 0.58f,
+                            hRatio = 0.49f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("Second Panel Content", fontSizeSp = 72f, textColorArgb = 0xFFAFEBFF.toInt())))
+                            )
+                        )
+                    ),
+                    interactiveTriggers = listOf(
+                        SlideInteractiveTrigger(
+                            triggerSpId = "16",
+                            enterSpIds = listOf("3")
+                        ),
+                        SlideInteractiveTrigger(
+                            triggerSpId = "17",
+                            enterSpIds = listOf("35"),
+                            exitSpIds = listOf("3")
+                        )
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = false, dynamicColor = false) {
+                PresentationDocumentView(
+                    document = doc,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        // First interactive panel is visible by default; second overlapping panel is hidden
+        composeRule.onNodeWithText("First Panel Content").assertIsDisplayed()
+        composeRule.onNodeWithText("Second Panel Content").assertDoesNotExist()
+
+        // Tap the trigger button on the slide (or chip) to switch sections
+        composeRule.onAllNodesWithText("INTRODUCTION").onFirst().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Second Panel Content").assertIsDisplayed()
+        composeRule.onNodeWithText("First Panel Content").assertDoesNotExist()
+    }
+
+    @Test
+    fun wordViewRendersPositionedPagesWithWatermarkAndSideBySideColumns() {
+        val doc = RenderedDocument.Word(
+            pageBackgroundFill = FillStyle(
+                imageBytes = samplePngBytes,
+                imageAlpha = 0.2f,
+                imageFitCenter = true
+            ),
+            blocks = listOf(
+                WordBlock.Paragraph(spans = listOf(RichTextSpan("CONTACT"))),
+                WordBlock.Paragraph(spans = listOf(RichTextSpan("SUMMARY")))
+            ),
+            positionedPages = listOf(
+                SlideData(
+                    slideNumber = 1,
+                    widthPt = 595.3f,
+                    heightPt = 841.9f,
+                    elements = listOf(
+                        SlideElement.TextShape(
+                            xRatio = 0f,
+                            yRatio = 0.08f,
+                            wRatio = 1f,
+                            hRatio = 0.16f,
+                            backgroundColorArgb = 0xFF8AB8FF.toInt(),
+                            paragraphs = emptyList()
+                        ),
+                        SlideElement.TextShape(
+                            xRatio = 0.04f,
+                            yRatio = 0.30f,
+                            wRatio = 0.30f,
+                            hRatio = 0.08f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("CONTACT", fontSizeSp = 14f)))
+                            )
+                        ),
+                        SlideElement.TextShape(
+                            xRatio = 0.44f,
+                            yRatio = 0.30f,
+                            wRatio = 0.50f,
+                            hRatio = 0.08f,
+                            paragraphs = listOf(
+                                SlideParagraph(spans = listOf(RichTextSpan("SUMMARY", fontSizeSp = 14f)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+        composeRule.setContent {
+            UniViewTheme(darkTheme = false, dynamicColor = false) {
+                WordDocumentView(
+                    document = doc,
+                    widthSizeClass = WindowWidthSizeClass.Compact,
+                    contentPadding = PaddingValues(0.dp)
+                )
+            }
+        }
+
+        val contactBounds = composeRule.onNodeWithText("CONTACT").assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val summaryBounds = composeRule.onNodeWithText("SUMMARY").assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "Expected SUMMARY (${summaryBounds.left}) to render to the right of CONTACT (${contactBounds.right})",
+            summaryBounds.left > contactBounds.right
+        )
     }
 }

@@ -1315,7 +1315,7 @@ class OoxmlParsersTest {
         assertEquals(SlideTransitionType.FADE, slide.transitionType)
         val shape = slide.elements.filterIsInstance<SlideElement.TextShape>().first()
         val para = shape.paragraphs.first()
-        assertEquals(0.8f, para.lineSpacingMultiplier.coerceAtLeast(0.8f), 0.1f)
+        assertEquals(0.944f, para.lineSpacingMultiplier, 0.05f)
         assertEquals(2f, para.spacingAfterPt, 0.01f)
     }
 
@@ -1748,6 +1748,456 @@ class OoxmlParsersTest {
         val smartText = smartArtShape.paragraphs.joinToString(" ") { p -> p.spans.joinToString("") { it.text } }
         assertTrue(smartText.contains("Plan"))
         assertTrue(smartText.contains("Build"))
+    }
+
+    @Test
+    fun parsesPortraitPosterWithNegativeOffCanvasDonutUseBgFillLargeFontsSpacersAndInteractiveTriggers() {
+        val presXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+              <p:sldSz cx="30275213" cy="42479913"/>
+            </p:presentation>
+        """.trimIndent()
+        val presRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val slideXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld>
+                <p:spTree>
+                  <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+                  <p:grpSpPr><a:xfrm/></p:grpSpPr>
+                  <p:sp useBgFill="1">
+                    <p:nvSpPr><p:cNvPr id="6" name="Selection Panel"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm><a:off x="-30022800" y="3924300"/><a:ext cx="41567100" cy="34544000"/></a:xfrm>
+                      <a:prstGeom prst="donut"><a:avLst><a:gd name="adj" fmla="val 22789"/></a:avLst></a:prstGeom>
+                      <a:ln><a:noFill/></a:ln>
+                    </p:spPr>
+                    <p:style><a:fillRef idx="1"><a:srgbClr val="4472C4"/></a:fillRef></p:style>
+                  </p:sp>
+                  <p:sp>
+                    <p:nvSpPr><p:cNvPr id="12" name="Poster Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm><a:off x="8667749" y="1466377"/><a:ext cx="21207414" cy="3046988"/></a:xfrm>
+                      <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                      <a:noFill/>
+                    </p:spPr>
+                    <p:txBody>
+                      <a:bodyPr wrap="square"/>
+                      <a:p><a:r><a:rPr sz="9600" b="1"/><a:t>Poster Headline</a:t></a:r></a:p>
+                    </p:txBody>
+                  </p:sp>
+                  <p:sp>
+                    <p:nvSpPr><p:cNvPr id="16" name="AbstractBtn"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm><a:off x="-916294" y="10123272"/><a:ext cx="7239000" cy="1323439"/></a:xfrm>
+                      <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                      <a:noFill/>
+                    </p:spPr>
+                    <p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="8000"/><a:t>ABSTRACT</a:t></a:r></a:p></p:txBody>
+                  </p:sp>
+                  <p:sp>
+                    <p:nvSpPr><p:cNvPr id="17" name="IntroBtn"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm><a:off x="1428749" y="13133079"/><a:ext cx="7239000" cy="1323439"/></a:xfrm>
+                      <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                      <a:noFill/>
+                    </p:spPr>
+                    <p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="8000"/><a:t>INTRODUCTION</a:t></a:r></a:p></p:txBody>
+                  </p:sp>
+                  <p:sp useBgFill="1">
+                    <p:nvSpPr><p:cNvPr id="3" name="Abstract_Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm><a:off x="12079593" y="10834136"/><a:ext cx="17795570" cy="20787828"/></a:xfrm>
+                      <a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>
+                      <a:ln><a:noFill/></a:ln>
+                      <a:effectLst><a:innerShdw blurRad="1270000"><a:srgbClr val="25C6FF"/></a:innerShdw></a:effectLst>
+                    </p:spPr>
+                    <p:style><a:fillRef idx="1"><a:srgbClr val="4472C4"/></a:fillRef></p:style>
+                    <p:txBody>
+                      <a:bodyPr anchor="ctr"/>
+                      <a:p><a:pPr><a:buChar char="•"/></a:pPr><a:r><a:rPr sz="7200"/><a:t>Point One</a:t></a:r></a:p>
+                      <a:p><a:pPr><a:buChar char="•"/></a:pPr><a:endParaRPr sz="7200"/></a:p>
+                      <a:p><a:pPr><a:buChar char="•"/></a:pPr><a:r><a:rPr sz="7200"/><a:t>Point Two</a:t></a:r></a:p>
+                    </p:txBody>
+                  </p:sp>
+                  <p:sp useBgFill="1">
+                    <p:nvSpPr><p:cNvPr id="35" name="Introduction_Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                    <p:spPr>
+                      <a:xfrm><a:off x="12079593" y="10834136"/><a:ext cx="17795570" cy="20787828"/></a:xfrm>
+                      <a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>
+                      <a:ln><a:noFill/></a:ln>
+                    </p:spPr>
+                    <p:style><a:fillRef idx="1"><a:srgbClr val="4472C4"/></a:fillRef></p:style>
+                    <p:txBody>
+                      <a:bodyPr anchor="ctr"/>
+                      <a:p><a:r><a:rPr sz="7200"/><a:t>Intro Content</a:t></a:r></a:p>
+                    </p:txBody>
+                  </p:sp>
+                </p:spTree>
+              </p:cSld>
+              <p:timing>
+                <p:tnLst>
+                  <p:par>
+                    <p:cTn id="1" nodeType="tmRoot">
+                      <p:childTnLst>
+                        <p:seq>
+                          <p:cTn id="2" nodeType="interactiveSeq">
+                            <p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:spTgt spid="16"/></p:tgtEl></p:cond></p:stCondLst>
+                            <p:childTnLst>
+                              <p:par><p:cTn id="3" presetClass="entr"><p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="3"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>
+                            </p:childTnLst>
+                          </p:cTn>
+                        </p:seq>
+                        <p:seq>
+                          <p:cTn id="13" nodeType="interactiveSeq">
+                            <p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:spTgt spid="17"/></p:tgtEl></p:cond></p:stCondLst>
+                            <p:childTnLst>
+                              <p:par>
+                                <p:cTn id="14"><p:childTnLst>
+                                  <p:par><p:cTn id="16" presetClass="entr"><p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="35"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>
+                                  <p:par><p:cTn id="19" presetClass="exit"><p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="3"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>
+                                </p:childTnLst></p:cTn>
+                              </p:par>
+                            </p:childTnLst>
+                          </p:cTn>
+                        </p:seq>
+                      </p:childTnLst>
+                    </p:cTn>
+                  </p:par>
+                </p:tnLst>
+                <p:bldLst>
+                  <p:bldP spid="3"/>
+                  <p:bldP spid="35"/>
+                </p:bldLst>
+              </p:timing>
+            </p:sld>
+        """.trimIndent()
+
+        val pptxZip = createZip(
+            "ppt/presentation.xml" to presXml,
+            "ppt/_rels/presentation.xml.rels" to presRels,
+            "ppt/slides/slide1.xml" to slideXml
+        )
+
+        val res = OoxmlParsers.parsePptx(ByteArrayInputStream(pptxZip))
+        val slide = res.slides.single()
+
+        // True portrait A0 dimensions preserved without 1920x1440 clamping
+        assertTrue(slide.widthPt > 2380f)
+        assertTrue(slide.heightPt > 3340f)
+        assertTrue(slide.widthPt < slide.heightPt)
+
+        val shapes = slide.elements.filterIsInstance<SlideElement.TextShape>()
+        val donut = shapes.first { it.spId == "6" }
+        assertTrue((donut.xRatio ?: 0f) < -0.95f)
+        assertTrue((donut.wRatio ?: 0f) > 1.35f)
+        assertNull("useBgFill=1 must not fall back to style/fillRef", donut.fillStyle)
+        assertNull(donut.backgroundColorArgb)
+        val donutPath = requireNotNull(donut.customSvgPathData)
+        assertTrue(donutPath.contains("M 500 0") && donutPath.contains(" 0 1 0 "))
+
+        val headline = shapes.first { it.spId == "12" }
+        assertEquals(96f, headline.paragraphs.single().spans.single().fontSizeSp ?: 0f, 0.1f)
+
+        val absBtn = shapes.first { it.spId == "16" }
+        assertEquals(80f, absBtn.paragraphs.single().spans.single().fontSizeSp ?: 0f, 0.1f)
+
+        val absPanel = shapes.first { it.spId == "3" }
+        assertNull("useBgFill=1 panel must stay transparent over background", absPanel.fillStyle)
+        assertNotNull("innerShdw on useBgFill panel provides subtle outline", absPanel.borderColorArgb)
+        assertEquals(2, absPanel.paragraphs.size)
+        assertTrue("Blank spacer paragraph should increase spacingAfterPt", absPanel.paragraphs[0].spacingAfterPt > 20f)
+        assertNull("Interactive bldLst target must not become additive mainSeq step", absPanel.animationStep)
+
+        val introPanel = shapes.first { it.spId == "35" }
+        assertNull(introPanel.animationStep)
+
+        assertEquals(2, slide.interactiveTriggers.size)
+        assertEquals("16", slide.interactiveTriggers[0].triggerSpId)
+        assertEquals(listOf("3"), slide.interactiveTriggers[0].enterSpIds)
+        assertEquals("17", slide.interactiveTriggers[1].triggerSpId)
+        assertEquals(listOf("35"), slide.interactiveTriggers[1].enterSpIds)
+        assertEquals(listOf("3"), slide.interactiveTriggers[1].exitSpIds)
+    }
+
+    @Test
+    fun parsesPptxEmptyTypePlaceholderMasterStyleBlankSpacerAndQuarterScaleAutofit() {
+        val presXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+              <p:sldSz cx="12192000" cy="6858000"/>
+            </p:presentation>
+        """.trimIndent()
+        val presRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val masterXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree/></p:cSld>
+              <p:txStyles>
+                <p:bodyStyle>
+                  <a:lvl1pPr>
+                    <a:lnSpc><a:spcPct val="90000"/></a:lnSpc>
+                    <a:spcBef><a:spcPts val="1000"/></a:spcBef>
+                    <a:defRPr sz="2400"/>
+                  </a:lvl1pPr>
+                </p:bodyStyle>
+              </p:txStyles>
+            </p:sldMaster>
+        """.trimIndent()
+        val layoutXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree>
+                <p:sp>
+                  <p:nvSpPr><p:cNvPr id="2" name="ContentPH"/><p:cNvSpPr/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>
+                  <p:spPr><a:xfrm><a:off x="609600" y="914400"/><a:ext cx="10000000" cy="5000000"/></a:xfrm></p:spPr>
+                </p:sp>
+              </p:spTree></p:cSld>
+            </p:sldLayout>
+        """.trimIndent()
+        val layoutRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rM" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val slideRels = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rL" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+            </Relationships>
+        """.trimIndent()
+        val slideXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree>
+                <p:sp>
+                  <p:nvSpPr><p:cNvPr id="2" name="ContentPH"/><p:cNvSpPr/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>
+                  <p:txBody>
+                    <a:bodyPr/>
+                    <a:p><a:r><a:t>do {</a:t></a:r></a:p>
+                    <a:p><a:endParaRPr sz="2200"/></a:p>
+                    <a:p><a:r><a:t>Critical Section</a:t></a:r></a:p>
+                  </p:txBody>
+                </p:sp>
+                <p:sp>
+                  <p:nvSpPr><p:cNvPr id="3" name="CodeBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                  <p:spPr><a:xfrm><a:off x="609600" y="914400"/><a:ext cx="6000000" cy="4000000"/></a:xfrm></p:spPr>
+                  <p:txBody>
+                    <a:bodyPr><a:normAutofit fontScale="25000"/></a:bodyPr>
+                    <a:p><a:r><a:rPr sz="5800"/><a:t>Scaled Code Line</a:t></a:r></a:p>
+                  </p:txBody>
+                </p:sp>
+              </p:spTree></p:cSld>
+            </p:sld>
+        """.trimIndent()
+
+        val zipBytes = createZip(
+            "ppt/presentation.xml" to presXml,
+            "ppt/_rels/presentation.xml.rels" to presRels,
+            "ppt/slideMasters/slideMaster1.xml" to masterXml,
+            "ppt/slideLayouts/slideLayout1.xml" to layoutXml,
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels" to layoutRels,
+            "ppt/slides/slide1.xml" to slideXml,
+            "ppt/slides/_rels/slide1.xml.rels" to slideRels
+        )
+
+        val res = OoxmlParsers.parsePptx(ByteArrayInputStream(zipBytes))
+        val shapes = res.slides.single().elements.filterIsInstance<SlideElement.TextShape>()
+
+        val ph = shapes.first { it.paragraphs.any { p -> p.spans.any { s -> s.text == "do {" } } }
+        assertEquals(24f, ph.paragraphs[0].spans.single().fontSizeSp ?: 0f, 0.2f)
+        assertTrue("Blank paragraph should produce full-line gap", ph.paragraphs[0].spacingAfterPt >= 20f)
+        assertEquals(10f, ph.paragraphs[1].spacingBeforePt, 0.2f)
+
+        val scaled = shapes.first { it.paragraphs.any { p -> p.spans.any { s -> s.text == "Scaled Code Line" } } }
+        assertEquals(14.5f, scaled.paragraphs.single().spans.single().fontSizeSp ?: 0f, 0.2f)
+    }
+
+    @Test
+    fun parsesDocxPositionedAnchoredLayoutWithBannerWrappedTextTwoColumnsConnectorsAndWatermark() {
+        val relsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+              <Relationship Id="rPic" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/avatar.png"/>
+            </Relationships>
+        """.trimIndent()
+        val hdrRelsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rWm" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/wm.png"/>
+            </Relationships>
+        """.trimIndent()
+        val headerXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                   xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                   xmlns:v="urn:schemas-microsoft-com:vml"
+                   xmlns:o="urn:schemas-microsoft-com:office:office">
+              <w:p>
+                <w:r>
+                  <w:pict>
+                    <v:shape id="WordPictureWatermark1" style="width:595pt;height:842pt">
+                      <v:imagedata r:id="rWm" o:title=""/>
+                    </v:shape>
+                  </w:pict>
+                </w:r>
+              </w:p>
+            </w:hdr>
+        """.trimIndent()
+        val docXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                        xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+                        xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+              <w:body>
+                <w:p>
+                  <w:r>
+                    <mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>
+                      <wp:anchor behindDoc="1" relativeHeight="100">
+                        <wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>
+                        <wp:positionV relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionV>
+                        <wp:extent cx="7559040" cy="1866900"/>
+                        <a:graphic><a:graphicData>
+                          <wps:wsp>
+                            <wps:spPr><a:solidFill><a:srgbClr val="8AB8FF"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr>
+                          </wps:wsp>
+                        </a:graphicData></a:graphic>
+                      </wp:anchor>
+                    </w:drawing></mc:Choice></mc:AlternateContent>
+                  </w:r>
+                  <w:r>
+                    <w:drawing>
+                      <wp:anchor behindDoc="0" relativeHeight="200" distL="114300" distR="114300">
+                        <wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>
+                        <wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>
+                        <wp:extent cx="1508760" cy="1874520"/>
+                        <wp:wrapSquare wrapText="bothSides"/>
+                        <a:graphic><a:graphicData>
+                          <pic:pic><pic:blipFill><a:blip r:embed="rPic"/></pic:blipFill></pic:pic>
+                        </a:graphicData></a:graphic>
+                      </wp:anchor>
+                    </w:drawing>
+                  </w:r>
+                  <w:r><w:rPr><w:sz w:val="72"/><w:color w:val="FFFFFF"/></w:rPr><w:t>ALICE SMITH</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:r>
+                    <mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>
+                      <wp:anchor behindDoc="0" relativeHeight="300">
+                        <wp:positionH relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionH>
+                        <wp:positionV relativeFrom="page"><wp:posOffset>3122930</wp:posOffset></wp:positionV>
+                        <wp:extent cx="2127250" cy="327660"/>
+                        <a:graphic><a:graphicData>
+                          <wps:wsp>
+                            <wps:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr>
+                            <wps:txbx><w:txbxContent><w:p><w:r><w:t>CONTACT</w:t></w:r></w:p></w:txbxContent></wps:txbx>
+                            <wps:bodyPr/>
+                          </wps:wsp>
+                        </a:graphicData></a:graphic>
+                      </wp:anchor>
+                    </w:drawing></mc:Choice></mc:AlternateContent>
+                  </w:r>
+                  <w:r>
+                    <mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>
+                      <wp:anchor behindDoc="0" relativeHeight="310">
+                        <wp:positionH relativeFrom="margin"><wp:posOffset>2679700</wp:posOffset></wp:positionH>
+                        <wp:positionV relativeFrom="page"><wp:posOffset>3122930</wp:posOffset></wp:positionV>
+                        <wp:extent cx="4602480" cy="323850"/>
+                        <a:graphic><a:graphicData>
+                          <wps:wsp>
+                            <wps:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr>
+                            <wps:txbx><w:txbxContent><w:p><w:r><w:t>SUMMARY</w:t></w:r></w:p></w:txbxContent></wps:txbx>
+                            <wps:bodyPr/>
+                          </wps:wsp>
+                        </a:graphicData></a:graphic>
+                      </wp:anchor>
+                    </w:drawing></mc:Choice></mc:AlternateContent>
+                  </w:r>
+                  <w:r>
+                    <mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>
+                      <wp:anchor behindDoc="0" relativeHeight="320">
+                        <wp:positionH relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionH>
+                        <wp:positionV relativeFrom="page"><wp:posOffset>3450000</wp:posOffset></wp:positionV>
+                        <wp:extent cx="2179320" cy="0"/>
+                        <a:graphic><a:graphicData>
+                          <wps:wsp>
+                            <wps:cNvCnPr/>
+                            <wps:spPr><a:prstGeom prst="line"><a:avLst/></a:prstGeom></wps:spPr>
+                            <wps:style><a:lnRef idx="1"><a:srgbClr val="4472C4"/></a:lnRef></wps:style>
+                            <wps:bodyPr/>
+                          </wps:wsp>
+                        </a:graphicData></a:graphic>
+                      </wp:anchor>
+                    </w:drawing></mc:Choice></mc:AlternateContent>
+                  </w:r>
+                </w:p>
+                <w:sectPr>
+                  <w:headerReference w:type="default" r:id="rHdr"/>
+                  <w:pgSz w:w="11906" w:h="16838"/>
+                  <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+                  <w:docGrid w:linePitch="435"/>
+                </w:sectPr>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+        val imgBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+        val zipBytes = createZipBytes(
+            "word/_rels/document.xml.rels" to relsXml.toByteArray(StandardCharsets.UTF_8),
+            "word/_rels/header1.xml.rels" to hdrRelsXml.toByteArray(StandardCharsets.UTF_8),
+            "word/header1.xml" to headerXml.toByteArray(StandardCharsets.UTF_8),
+            "word/document.xml" to docXml.toByteArray(StandardCharsets.UTF_8),
+            "word/media/avatar.png" to imgBytes,
+            "word/media/wm.png" to imgBytes
+        )
+
+        val word = OoxmlParsers.parseDocx(ByteArrayInputStream(zipBytes))
+        assertEquals(1, word.positionedPages.size)
+        val page = word.positionedPages.single()
+        assertEquals(595.3f, page.widthPt, 0.2f)
+        assertEquals(841.9f, page.heightPt, 0.2f)
+        assertNotNull(word.pageBackgroundFill?.imageBytes)
+        assertEquals(0.2f, word.pageBackgroundFill?.imageAlpha ?: 0f, 0.01f)
+
+        val textShapes = page.elements.filterIsInstance<SlideElement.TextShape>()
+        val banner = textShapes.first { it.backgroundColorArgb == 0xFF8AB8FF.toInt() }
+        val title = textShapes.first { it.paragraphs.any { p -> p.spans.any { s -> s.text == "ALICE SMITH" } } }
+        // Wrapped title must sit to the right of the wrapSquare image (x > 120pt)
+        assertTrue((title.xRatio ?: 0f) * page.widthPt > 120f)
+        // Banner must be z-ordered before title
+        assertTrue(page.elements.indexOf(banner) < page.elements.indexOf(title))
+
+        val contact = textShapes.first { it.paragraphs.any { p -> p.spans.any { s -> s.text == "CONTACT" } } }
+        val summary = textShapes.first { it.paragraphs.any { p -> p.spans.any { s -> s.text == "SUMMARY" } } }
+        assertNull("Pure white borderless shape over watermark must stay transparent", contact.backgroundColorArgb)
+        assertTrue("SUMMARY must sit in right column beside CONTACT", (summary.xRatio ?: 0f) > (contact.xRatio ?: 0f) + 0.25f)
+
+        val connector = textShapes.first { it.paragraphs.isEmpty() && it.backgroundColorArgb == 0xFF4472C4.toInt() }
+        assertTrue((connector.hRatio ?: 0f) * page.heightPt >= 1.5f)
     }
 
     private fun createZip(vararg entries: Pair<String, String>): ByteArray {

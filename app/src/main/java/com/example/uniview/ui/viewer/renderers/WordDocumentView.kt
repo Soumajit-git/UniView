@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +73,11 @@ internal fun WordDocumentViewImpl(
             LazyColumn(
                 state = listState,
                 modifier = widthMod,
+                verticalArrangement = if (document.positionedPages.isNotEmpty()) {
+                    Arrangement.spacedBy(12.dp)
+                } else {
+                    Arrangement.Top
+                },
                 contentPadding = PaddingValues(
                     start = if (widthSizeClass == WindowWidthSizeClass.Compact) 10.dp else 24.dp,
                     end = if (widthSizeClass == WindowWidthSizeClass.Compact) 10.dp else 24.dp,
@@ -78,73 +85,143 @@ internal fun WordDocumentViewImpl(
                     bottom = contentPadding.calculateBottomPadding() + 32.dp
                 )
             ) {
-                item(key = "paper_sheet_container") {
-                    Surface(
-                        color = paperBg,
-                        shape = RoundedCornerShape(10.dp),
-                        shadowElevation = 2.dp,
-                        border = BorderStroke(0.5.dp, PaperGridBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            if (document.pageBackgroundFill != null) {
-                                FillStyleBackground(
-                                    fill = document.pageBackgroundFill,
-                                    fallbackColor = paperBg,
-                                    modifier = Modifier.matchParentSize()
-                                )
-                            }
-
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(
-                                        horizontal = if (widthSizeClass == WindowWidthSizeClass.Compact) 18.dp else 36.dp,
-                                        vertical = 24.dp
-                                    ),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                if (document.positionedPages.isNotEmpty()) {
+                    if (document.headerBlocks.isNotEmpty()) {
+                        item(key = "positioned_header") {
+                            Surface(
+                                color = paperBg,
+                                shape = RoundedCornerShape(10.dp),
+                                shadowElevation = 1.dp,
+                                border = BorderStroke(0.5.dp, PaperGridBorder),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                if (document.headerBlocks.isNotEmpty()) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        document.headerBlocks.forEach { block ->
-                                            WordBlockItem(
-                                                block = block,
-                                                defaultInkColor = sheetInkColor.copy(alpha = 0.78f)
-                                            )
-                                        }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    document.headerBlocks.forEach { block ->
+                                        WordBlockItem(
+                                            block = block,
+                                            defaultInkColor = sheetInkColor.copy(alpha = 0.78f)
+                                        )
                                     }
-                                    HorizontalDivider(
-                                        thickness = 0.5.dp,
-                                        color = PaperGridBorder.copy(alpha = 0.75f),
-                                        modifier = Modifier.padding(bottom = 4.dp)
+                                }
+                            }
+                        }
+                    }
+
+                    itemsIndexed(
+                        items = document.positionedPages,
+                        key = { _, page -> "page_${page.slideNumber}" }
+                    ) { _, page ->
+                        val pageAspect = (page.widthPt / page.heightPt).coerceIn(0.4f, 3.0f)
+                        SlideCanvasSurface(
+                            slide = page,
+                            revealedStep = Int.MAX_VALUE,
+                            backgroundFillOverride = document.pageBackgroundFill,
+                            shapeCornerDp = 10.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(pageAspect)
+                        )
+                    }
+
+                    if (document.footerBlocks.isNotEmpty()) {
+                        item(key = "positioned_footer") {
+                            Surface(
+                                color = paperBg,
+                                shape = RoundedCornerShape(10.dp),
+                                shadowElevation = 1.dp,
+                                border = BorderStroke(0.5.dp, PaperGridBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    document.footerBlocks.forEach { block ->
+                                        WordBlockItem(
+                                            block = block,
+                                            defaultInkColor = sheetInkColor.copy(alpha = 0.78f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    item(key = "paper_sheet_container") {
+                        Surface(
+                            color = paperBg,
+                            shape = RoundedCornerShape(10.dp),
+                            shadowElevation = 2.dp,
+                            border = BorderStroke(0.5.dp, PaperGridBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                if (document.pageBackgroundFill != null) {
+                                    FillStyleBackground(
+                                        fill = document.pageBackgroundFill,
+                                        fallbackColor = paperBg,
+                                        modifier = Modifier.matchParentSize()
                                     )
                                 }
 
-                                document.blocks.forEach { block ->
-                                    WordBlockItem(
-                                        block = block,
-                                        defaultInkColor = sheetInkColor
-                                    )
-                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            horizontal = if (widthSizeClass == WindowWidthSizeClass.Compact) 18.dp else 36.dp,
+                                            vertical = 24.dp
+                                        ),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (document.headerBlocks.isNotEmpty()) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            document.headerBlocks.forEach { block ->
+                                                WordBlockItem(
+                                                    block = block,
+                                                    defaultInkColor = sheetInkColor.copy(alpha = 0.78f)
+                                                )
+                                            }
+                                        }
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = PaperGridBorder.copy(alpha = 0.75f),
+                                            modifier = Modifier.padding(bottom = 4.dp)
+                                        )
+                                    }
 
-                                if (document.footerBlocks.isNotEmpty()) {
-                                    HorizontalDivider(
-                                        thickness = 0.5.dp,
-                                        color = PaperGridBorder.copy(alpha = 0.75f),
-                                        modifier = Modifier.padding(top = 6.dp)
-                                    )
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        document.footerBlocks.forEach { block ->
-                                            WordBlockItem(
-                                                block = block,
-                                                defaultInkColor = sheetInkColor.copy(alpha = 0.78f)
-                                            )
+                                    document.blocks.forEach { block ->
+                                        WordBlockItem(
+                                            block = block,
+                                            defaultInkColor = sheetInkColor
+                                        )
+                                    }
+
+                                    if (document.footerBlocks.isNotEmpty()) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = PaperGridBorder.copy(alpha = 0.75f),
+                                            modifier = Modifier.padding(top = 6.dp)
+                                        )
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            document.footerBlocks.forEach { block ->
+                                                WordBlockItem(
+                                                    block = block,
+                                                    defaultInkColor = sheetInkColor.copy(alpha = 0.78f)
+                                                )
+                                            }
                                         }
                                     }
                                 }

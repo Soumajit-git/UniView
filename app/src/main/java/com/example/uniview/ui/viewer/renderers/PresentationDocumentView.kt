@@ -34,6 +34,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -55,6 +57,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -92,6 +95,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -102,6 +106,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.PathParser
 import com.example.uniview.model.DocFontFamily
+import com.example.uniview.model.FillStyle
 import com.example.uniview.model.RenderedDocument
 import com.example.uniview.model.SlideAnimationEffect
 import com.example.uniview.model.SlideData
@@ -211,6 +216,7 @@ internal fun PresentationDocumentViewImpl(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
+            maxScale = 6f,
             onScaleChanged = { viewportScale = it }
         ) {
             HorizontalPager(
@@ -482,6 +488,7 @@ private fun SlideOverviewDialog(
                         val inkColor = (slide.backgroundFill?.solidColorArgb ?: slide.backgroundColorArgb)
                             ?.let { contrastingTextColor(it) } ?: PaperInk
 
+                        val thumbAspect = (slide.widthPt / slide.heightPt).coerceIn(0.6f, 2.2f)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = bgColor,
@@ -492,7 +499,7 @@ private fun SlideOverviewDialog(
                             shadowElevation = if (isCurrent) 4.dp else 1.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(16f / 10f)
+                                .aspectRatio(thumbAspect)
                                 .clickable { onSelectSlide(index) }
                         ) {
                             Column(
@@ -608,6 +615,7 @@ private fun PresentationSlideshowDialog(
     )
     val scope = rememberCoroutineScope()
     val stepBySlide = remember { mutableStateMapOf<Int, Int>() }
+    val activeTriggerBySlide = remember { mutableStateMapOf<Int, String?>() }
 
     Dialog(
         onDismissRequest = { onDismiss(slideshowPagerState.currentPage) },
@@ -640,7 +648,12 @@ private fun PresentationSlideshowDialog(
                     slide.elements.mapNotNull { it.animationStep }.maxOrNull() ?: 0
                 }
                 val revealedStep = stepBySlide[slide.slideNumber] ?: 0
-                val slideAspect = (slide.widthPt / slide.heightPt).coerceIn(1.1f, 2.2f)
+                val slideAspect = (slide.widthPt / slide.heightPt).coerceIn(0.4f, 3.0f)
+                val activeTriggerId = if (activeTriggerBySlide.containsKey(slide.slideNumber)) {
+                    activeTriggerBySlide[slide.slideNumber]
+                } else {
+                    slide.interactiveTriggers.firstOrNull()?.triggerSpId
+                }
 
                 Box(
                     modifier = Modifier
@@ -707,6 +720,10 @@ private fun PresentationSlideshowDialog(
                         SlideCanvasSurface(
                             slide = slide,
                             revealedStep = revealedStep,
+                            activeInteractiveTriggerId = activeTriggerId,
+                            onInteractiveTriggerClick = { clickedId ->
+                                activeTriggerBySlide[slide.slideNumber] = clickedId
+                            },
                             modifier = canvasModifier
                         )
                     }
@@ -779,6 +796,31 @@ private fun TrueFidelitySlideView(
         slide.elements.mapNotNull { it.animationStep }.maxOrNull() ?: 0
     }
     var revealedStep by rememberSaveable(slide.slideNumber) { mutableIntStateOf(0) }
+    var activeInteractiveTriggerId by rememberSaveable(slide.slideNumber) {
+        mutableStateOf(slide.interactiveTriggers.firstOrNull()?.triggerSpId)
+    }
+
+    val interactiveTabs = remember(slide.elements, slide.interactiveTriggers) {
+        if (slide.interactiveTriggers.isEmpty()) {
+            emptyList()
+        } else {
+            val textBySpId = slide.elements
+                .filterIsInstance<SlideElement.TextShape>()
+                .mapNotNull { el ->
+                    val id = el.spId ?: return@mapNotNull null
+                    val label = el.paragraphs.joinToString(" ") { p ->
+                        p.spans.joinToString("") { it.text }
+                    }.trim().replace(Regex("\\s+"), " ")
+                    id to label
+                }
+                .toMap()
+            slide.interactiveTriggers.mapIndexed { idx, trigger ->
+                val raw = textBySpId[trigger.triggerSpId].orEmpty()
+                val label = raw.ifBlank { "Section ${idx + 1}" }
+                trigger.triggerSpId to label
+            }
+        }
+    }
 
     Column(
         modifier = modifier.verticalScroll(rememberScrollState()),
@@ -796,15 +838,46 @@ private fun TrueFidelitySlideView(
             Modifier
         }
 
-        val slideAspect = (slide.widthPt / slide.heightPt).coerceIn(1.1f, 2.2f)
+        val slideAspect = (slide.widthPt / slide.heightPt).coerceIn(0.4f, 3.0f)
         SlideCanvasSurface(
             slide = slide,
             revealedStep = revealedStep,
+            activeInteractiveTriggerId = activeInteractiveTriggerId,
+            onInteractiveTriggerClick = { clickedId ->
+                activeInteractiveTriggerId = clickedId
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(slideAspect)
                 .then(tapAdvanceMod)
         )
+
+        if (interactiveTabs.isNotEmpty()) {
+            GlassSurface(shape = RoundedCornerShape(12.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    interactiveTabs.forEach { (triggerId, label) ->
+                        FilterChip(
+                            selected = activeInteractiveTriggerId == triggerId,
+                            onClick = { activeInteractiveTriggerId = triggerId },
+                            label = {
+                                Text(
+                                    text = label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+        }
 
         if (slide.isHidden) {
             GlassSurface(shape = RoundedCornerShape(10.dp)) {
@@ -881,16 +954,40 @@ private fun TrueFidelitySlideView(
 }
 
 @Composable
-private fun SlideCanvasSurface(
+internal fun SlideCanvasSurface(
     slide: SlideData,
     revealedStep: Int,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeInteractiveTriggerId: String? = null,
+    onInteractiveTriggerClick: (String) -> Unit = {},
+    backgroundFillOverride: FillStyle? = null,
+    shapeCornerDp: Dp = 12.dp
 ) {
-    val slideBgArgb = slide.backgroundFill?.solidColorArgb ?: slide.backgroundColorArgb
+    val effectiveBackgroundFill = backgroundFillOverride ?: slide.backgroundFill
+    val slideBgArgb = effectiveBackgroundFill?.solidColorArgb ?: slide.backgroundColorArgb
     val slideBg = slideBgArgb?.let { Color(it) } ?: PaperBackground
 
+    val allInteractiveTargetIds = remember(slide.interactiveTriggers) {
+        slide.interactiveTriggers.flatMap { it.enterSpIds }.toSet()
+    }
+    val triggerSpIds = remember(slide.interactiveTriggers) {
+        slide.interactiveTriggers.map { it.triggerSpId }.toSet()
+    }
+    val visibleInteractiveTargetIds = remember(slide.interactiveTriggers, activeInteractiveTriggerId) {
+        if (slide.interactiveTriggers.isEmpty()) {
+            emptySet()
+        } else {
+            val active = activeInteractiveTriggerId ?: slide.interactiveTriggers.first().triggerSpId
+            slide.interactiveTriggers
+                .firstOrNull { it.triggerSpId == active }
+                ?.enterSpIds
+                ?.toSet()
+                .orEmpty()
+        }
+    }
+
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(shapeCornerDp),
         color = slideBg,
         shadowElevation = 3.dp,
         border = BorderStroke(0.5.dp, PaperGridBorder),
@@ -901,9 +998,9 @@ private fun SlideCanvasSurface(
                 .fillMaxSize()
                 .clipToBounds()
         ) {
-            if (slide.backgroundFill != null) {
+            if (effectiveBackgroundFill != null) {
                 FillStyleBackground(
-                    fill = slide.backgroundFill,
+                    fill = effectiveBackgroundFill,
                     fallbackColor = slideBg,
                     modifier = Modifier.matchParentSize()
                 )
@@ -913,7 +1010,7 @@ private fun SlideCanvasSurface(
             val canvasW = maxWidth
             val canvasH = maxHeight
             // Scale proportionally to fixed slide coordinates while neutralizing OS font-boost inflation.
-            val rawScale = (canvasW.value / slide.widthPt.coerceAtLeast(360f)).coerceIn(0.30f, 2.2f)
+            val rawScale = (canvasW.value / slide.widthPt.coerceAtLeast(360f)).coerceIn(0.06f, 2.5f)
             val fontScale = rawScale / density.fontScale.coerceAtLeast(0.5f)
 
             val positioned = slide.elements.filter {
@@ -928,17 +1025,28 @@ private fun SlideCanvasSurface(
                 val y = canvasH * (element.yRatio ?: 0f)
                 val w = canvasW * (element.wRatio ?: 0.5f)
                 val h = canvasH * (element.hRatio ?: 0.3f)
+                val elementSpId = element.spId
+                val isTrigger = elementSpId != null && elementSpId in triggerSpIds
+                val triggerClickMod = if (isTrigger) {
+                    Modifier.clickable { onInteractiveTriggerClick(elementSpId) }
+                } else {
+                    Modifier
+                }
 
                 Box(
                     modifier = Modifier
                         .offset(x = x, y = y)
+                        .wrapContentSize(align = Alignment.TopStart, unbounded = true)
                         .width(w)
                         .height(h)
                         .clipToBounds()
+                        .then(triggerClickMod)
                 ) {
                     AnimatedSlideElementWrapper(
                         element = element,
-                        revealedStep = revealedStep
+                        revealedStep = revealedStep,
+                        allInteractiveTargetIds = allInteractiveTargetIds,
+                        visibleInteractiveTargetIds = visibleInteractiveTargetIds
                     ) {
                         SlideElementContent(
                             element = element,
@@ -966,7 +1074,9 @@ private fun SlideCanvasSurface(
                     unpositioned.forEach { element ->
                         AnimatedSlideElementWrapper(
                             element = element,
-                            revealedStep = revealedStep
+                            revealedStep = revealedStep,
+                            allInteractiveTargetIds = allInteractiveTargetIds,
+                            visibleInteractiveTargetIds = visibleInteractiveTargetIds
                         ) {
                             SlideElementContent(
                                 element = element,
@@ -988,22 +1098,28 @@ private fun SlideCanvasSurface(
 private fun AnimatedSlideElementWrapper(
     element: SlideElement,
     revealedStep: Int,
+    allInteractiveTargetIds: Set<String> = emptySet(),
+    visibleInteractiveTargetIds: Set<String> = emptySet(),
     content: @Composable () -> Unit
 ) {
+    val spId = element.spId
+    val isInteractiveControlled = spId != null && spId in allInteractiveTargetIds
+    val interactiveVisible = !isInteractiveControlled || spId in visibleInteractiveTargetIds
     val step = element.animationStep
-    if (step == null) {
+    if (step == null && !isInteractiveControlled) {
         content()
         return
     }
+    val stepVisible = step == null || revealedStep >= step
     val enter = when (element.animationEffect) {
         SlideAnimationEffect.FLY_IN -> fadeIn(tween(280)) + slideInVertically(tween(320)) { it / 3 }
         SlideAnimationEffect.ZOOM_IN -> fadeIn(tween(280)) + scaleIn(tween(320), initialScale = 0.78f)
         SlideAnimationEffect.WIPE_IN -> fadeIn(tween(260)) + expandHorizontally(tween(320))
         SlideAnimationEffect.FADE_IN,
-        SlideAnimationEffect.NONE -> fadeIn(tween(320))
+        SlideAnimationEffect.NONE -> fadeIn(tween(240))
     }
     AnimatedVisibility(
-        visible = revealedStep >= step,
+        visible = interactiveVisible && stepVisible,
         enter = enter
     ) {
         content()
@@ -1201,24 +1317,20 @@ private fun SlideElementContent(
                     verticalArrangement = Arrangement.spacedBy(0.dp, vAlignment)
                 ) {
                     element.paragraphs.forEach { para ->
-                        val hasMono = para.spans.any { it.fontFamily == DocFontFamily.MONOSPACE }
-                        val metricAdjustedSpans = if (hasMono) {
-                            remember(para.spans) {
-                                para.spans.map { sp ->
-                                    if (sp.fontFamily == DocFontFamily.MONOSPACE && sp.fontSizeSp != null) {
-                                        sp.copy(fontSizeSp = sp.fontSizeSp * 0.93f)
-                                    } else {
-                                        sp
-                                    }
+                        val metricAdjustedSpans = remember(para.spans) {
+                            para.spans.map { sp ->
+                                val factor = if (sp.fontFamily == DocFontFamily.MONOSPACE) 0.92f else 0.94f
+                                if (sp.fontSizeSp != null) {
+                                    sp.copy(fontSizeSp = sp.fontSizeSp * factor)
+                                } else {
+                                    sp
                                 }
                             }
-                        } else {
-                            para.spans
                         }
-                        val firstSpanSize = metricAdjustedSpans.firstOrNull()?.fontSizeSp ?: 14f
+                        val firstSpanSize = metricAdjustedSpans.firstOrNull()?.fontSizeSp ?: (14f * 0.94f)
                         val baseSize = firstSpanSize * fontScale
-                        val topSpace = (para.spacingBeforePt * rawScale).coerceIn(0f, 24f).dp
-                        val bottomSpace = (para.spacingAfterPt * rawScale).coerceIn(0f, 24f).dp
+                        val topSpace = (para.spacingBeforePt * rawScale).coerceIn(0f, 48f).dp
+                        val bottomSpace = (para.spacingAfterPt * rawScale).coerceIn(0f, 48f).dp
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1231,7 +1343,7 @@ private fun SlideElementContent(
                             if (para.isBullet) {
                                 Text(
                                     text = para.bulletChar,
-                                    fontSize = baseSize.coerceIn(3.2f, 64f).sp,
+                                    fontSize = baseSize.coerceIn(1.5f, 120f).sp,
                                     color = para.bulletColorArgb?.let { Color(it) }
                                         ?: metricAdjustedSpans.firstOrNull()?.textColorArgb?.let { Color(it) }
                                         ?: fallbackTextColor,
@@ -1242,14 +1354,15 @@ private fun SlideElementContent(
                                 buildRichAnnotatedString(
                                     spans = metricAdjustedSpans,
                                     fontScale = fontScale,
-                                    minFontSizeSp = 3.2f
+                                    minFontSizeSp = 1.5f
                                 )
                             }
                             Text(
                                 text = annotated,
                                 style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = baseSize.coerceIn(3.2f, 64f).sp,
-                                    lineHeight = (baseSize * para.lineSpacingMultiplier).coerceIn(3.8f, 76f).sp
+                                    fontSize = baseSize.coerceIn(1.5f, 120f).sp,
+                                    lineHeight = (baseSize * para.lineSpacingMultiplier).coerceIn(1.8f, 144f).sp,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
                                 ),
                                 color = fallbackTextColor,
                                 textAlign = mapComposeTextAlign(para.align),

@@ -430,6 +430,13 @@ sealed interface SlideElement {
 }
 
 @Immutable
+data class SlideInteractiveTrigger(
+    val triggerSpId: String,
+    val enterSpIds: List<String>,
+    val exitSpIds: List<String> = emptyList()
+)
+
+@Immutable
 data class SlideData(
     val slideNumber: Int,
     val widthPt: Float = 960f,
@@ -441,7 +448,8 @@ data class SlideData(
     val backgroundFill: FillStyle? = null,
     val transitionType: SlideTransitionType = SlideTransitionType.NONE,
     val transitionDurationMs: Int = 450,
-    val isHidden: Boolean = false
+    val isHidden: Boolean = false,
+    val interactiveTriggers: List<SlideInteractiveTrigger> = emptyList()
 )
 
 sealed interface XpsElement {
@@ -521,10 +529,11 @@ sealed interface RenderedDocument {
         val isEmpty: Boolean = blocks.isEmpty(),
         val pageBackgroundFill: FillStyle? = null,
         val headerBlocks: List<WordBlock> = emptyList(),
-        val footerBlocks: List<WordBlock> = emptyList()
+        val footerBlocks: List<WordBlock> = emptyList(),
+        val positionedPages: List<SlideData> = emptyList()
     ) : RenderedDocument {
         val hasAnyContent: Boolean
-            get() = !isEmpty || headerBlocks.isNotEmpty() || footerBlocks.isNotEmpty()
+            get() = !isEmpty || headerBlocks.isNotEmpty() || footerBlocks.isNotEmpty() || positionedPages.isNotEmpty()
     }
 
     @Immutable

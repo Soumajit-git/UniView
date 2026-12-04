@@ -9,6 +9,9 @@ import com.example.uniview.model.FillStyle
 import com.example.uniview.model.GradientStop
 import com.example.uniview.model.RenderedDocument
 import com.example.uniview.model.RichTextSpan
+import com.example.uniview.model.SlideData
+import com.example.uniview.model.SlideElement
+import com.example.uniview.model.SlideParagraph
 import com.example.uniview.model.SlideVerticalAlign
 import com.example.uniview.model.WordBlock
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.DEFAULT_CLR_MAP
@@ -32,6 +35,7 @@ import com.example.uniview.parser.ooxml.OoxmlXmlUtils.readZipEntries
 import com.example.uniview.parser.ooxml.OoxmlXmlUtils.resolveWordThemeAttribute
 import org.w3c.dom.Element
 import java.io.InputStream
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 internal object DocxParser {
@@ -40,6 +44,10 @@ internal object DocxParser {
 
     private class DocxBackgroundCollector(
         var fillStyle: FillStyle? = null
+    )
+
+    private class DocxParagraphBehindHolder(
+        var behindShapeBgArgb: Int? = null
     )
 
     private class DocxFieldState(
@@ -314,13 +322,24 @@ internal object DocxParser {
         }
 
         val resolvedBgFill = bgCollector.fillStyle
+        val positionedPages = buildDocxPositionedPages(
+            body = body,
+            styles = stylesContext,
+            themeColorMap = themeColorMap,
+            numberingFormats = numberingFormats,
+            docRels = docRels,
+            hyperlinkIds = hyperlinkIds,
+            entries = entries,
+            pageBackgroundFill = resolvedBgFill
+        )
         return RenderedDocument.Word(
             blocks = blocks,
             pageBackgroundColorArgb = resolvedBgFill?.solidColorArgb,
-            isEmpty = blocks.isEmpty() && headerBlocks.isEmpty() && footerBlocks.isEmpty(),
+            isEmpty = blocks.isEmpty() && headerBlocks.isEmpty() && footerBlocks.isEmpty() && positionedPages.isEmpty(),
             pageBackgroundFill = resolvedBgFill,
             headerBlocks = headerBlocks,
-            footerBlocks = footerBlocks
+            footerBlocks = footerBlocks,
+            positionedPages = positionedPages
         )
     }
 
@@ -900,6 +919,7 @@ internal object DocxParser {
         }
 
         val extractedExtraBlocks = mutableListOf<WordBlock>()
+        val paraBehindHolder = DocxParagraphBehindHolder()
         extractDocxEmbeddedObjects(
             element = pEl,
             align = align,
@@ -912,7 +932,8 @@ internal object DocxParser {
             listCounters = listCounters,
             outBlocks = extractedExtraBlocks,
             bgCollector = bgCollector,
-            isHeaderOrFooter = isHeaderOrFooter
+            isHeaderOrFooter = isHeaderOrFooter,
+            paraBehindHolder = paraBehindHolder
         )
 
         val inlineRunDefaults = pPr?.let { findFirstChildLocal(it, "rPr") }
@@ -931,6 +952,7 @@ internal object DocxParser {
             hyperlinkIds = hyperlinkIds
         )
         val combinedText = spans.joinToString("") { it.text }
+        val effectiveParaBgArgb = mergedPara.bgColorArgb ?: paraBehindHolder.behindShapeBgArgb
 
         if (combinedText.isNotBlank()) {
             if (headingLevel != null) {
@@ -939,7 +961,7 @@ internal object DocxParser {
                         level = headingLevel,
                         spans = spans,
                         align = align,
-                        backgroundColorArgb = mergedPara.bgColorArgb,
+                        backgroundColorArgb = effectiveParaBgArgb,
                         spacingBeforeDp = mergedPara.spacingBeforeDp ?: 10f,
                         spacingAfterDp = mergedPara.spacingAfterDp ?: 4f
                     )
@@ -951,7 +973,7 @@ internal object DocxParser {
                         listMarker = listMarker,
                         indentLevel = indentLevel,
                         align = align,
-                        backgroundColorArgb = mergedPara.bgColorArgb,
+                        backgroundColorArgb = effectiveParaBgArgb,
                         leftBorderColorArgb = mergedPara.leftBorderColorArgb,
                         spacingBeforeDp = mergedPara.spacingBeforeDp ?: 0f,
                         spacingAfterDp = mergedPara.spacingAfterDp ?: 6f,
@@ -980,7 +1002,8 @@ internal object DocxParser {
         listCounters: MutableMap<Pair<String, Int>, Int>,
         outBlocks: MutableList<WordBlock>,
         bgCollector: DocxBackgroundCollector?,
-        isHeaderOrFooter: Boolean
+        isHeaderOrFooter: Boolean,
+        paraBehindHolder: DocxParagraphBehindHolder? = null
     ) {
         fun walk(el: Element) {
             for (child in directChildrenUnwrapped(el)) {
@@ -997,7 +1020,8 @@ internal object DocxParser {
                         listCounters = listCounters,
                         outBlocks = outBlocks,
                         bgCollector = bgCollector,
-                        isHeaderOrFooter = isHeaderOrFooter
+                        isHeaderOrFooter = isHeaderOrFooter,
+                        paraBehindHolder = paraBehindHolder
                     )
                     "pict" -> extractDocxPict(
                         pictEl = child,
@@ -1011,7 +1035,8 @@ internal object DocxParser {
                         listCounters = listCounters,
                         outBlocks = outBlocks,
                         bgCollector = bgCollector,
-                        isHeaderOrFooter = isHeaderOrFooter
+                        isHeaderOrFooter = isHeaderOrFooter,
+                        paraBehindHolder = paraBehindHolder
                     )
                     "r", "hyperlink", "ins", "smartTag", "sdt", "sdtContent" -> walk(child)
                 }
@@ -1034,7 +1059,8 @@ internal object DocxParser {
         listCounters: MutableMap<Pair<String, Int>, Int>,
         outBlocks: MutableList<WordBlock>,
         bgCollector: DocxBackgroundCollector?,
-        isHeaderOrFooter: Boolean
+        isHeaderOrFooter: Boolean,
+        paraBehindHolder: DocxParagraphBehindHolder? = null
     ) {
         fun walkDrawing(
             el: Element,
@@ -1068,6 +1094,12 @@ internal object DocxParser {
                     }
                     "wsp" -> {
                         val localBg = extractDrawingShapeFillColor(child, themeColorMap) ?: shapeBgArgb
+                        if (behindMode != DocxBehindMode.NONE && localBg != null &&
+                            findFirstChildLocal(child, "txbx") == null &&
+                            paraBehindHolder != null && paraBehindHolder.behindShapeBgArgb == null
+                        ) {
+                            paraBehindHolder.behindShapeBgArgb = localBg
+                        }
                         walkDrawing(child, extentPt, behindMode, localBg)
                     }
                     "blip" -> {
@@ -1153,7 +1185,8 @@ internal object DocxParser {
         listCounters: MutableMap<Pair<String, Int>, Int>,
         outBlocks: MutableList<WordBlock>,
         bgCollector: DocxBackgroundCollector?,
-        isHeaderOrFooter: Boolean
+        isHeaderOrFooter: Boolean,
+        paraBehindHolder: DocxParagraphBehindHolder? = null
     ) {
         fun walkPict(
             el: Element,
@@ -1174,11 +1207,17 @@ internal object DocxParser {
                         val vmlColor = if (isUnfilled) {
                             null
                         } else {
-                            parseWordHexColor(child.getAttribute("fillcolor"))
-                                ?: fillEl?.let { parseWordHexColor(it.getAttribute("color")) }
+                            parseVmlColor(child.getAttribute("fillcolor"))
+                                ?: fillEl?.let { parseVmlColor(it.getAttribute("color")) }
                                 ?: shapeBgArgb
                         }
                         val behind = isBehindZIndex || BEHIND_ZINDEX_REGEX.containsMatchIn(styleStr.lowercase())
+                        if (behind && vmlColor != null &&
+                            findFirstChildLocal(child, "textbox") == null &&
+                            paraBehindHolder != null && paraBehindHolder.behindShapeBgArgb == null
+                        ) {
+                            paraBehindHolder.behindShapeBgArgb = vmlColor
+                        }
                         walkPict(child, nextSize, vmlColor, behind)
                     }
                     "textpath" -> {
@@ -1732,5 +1771,582 @@ internal object DocxParser {
         val rows = mutableRows.map { DocTableRow(it) }
         if (rows.isEmpty()) return null
         return WordBlock.Table(rows = rows, columnWidthsPt = colWidthsPt)
+    }
+
+    private fun parseVmlColor(raw: String?): Int? {
+        val clean = raw?.trim()?.substringBefore(' ')?.lowercase().orEmpty()
+        if (clean.isBlank()) return null
+        parseWordHexColor(clean)?.let { return it }
+        return when (clean) {
+            "white" -> 0xFFFFFFFF.toInt()
+            "black" -> 0xFF000000.toInt()
+            "red" -> 0xFFFF0000.toInt()
+            "green" -> 0xFF008000.toInt()
+            "blue" -> 0xFF0000FF.toInt()
+            "yellow" -> 0xFFFFFF00.toInt()
+            "gray", "grey" -> 0xFF808080.toInt()
+            "silver" -> 0xFFC0C0C0.toInt()
+            "navy" -> 0xFF000080.toInt()
+            "teal" -> 0xFF008080.toInt()
+            "aqua", "cyan" -> 0xFF00FFFF.toInt()
+            "maroon" -> 0xFF800000.toInt()
+            "purple" -> 0xFF800080.toInt()
+            else -> null
+        }
+    }
+
+    private data class DocxPageGeometry(
+        val widthPt: Float,
+        val heightPt: Float,
+        val marginTopPt: Float,
+        val marginBottomPt: Float,
+        val marginLeftPt: Float,
+        val marginRightPt: Float,
+        val linePitchPt: Float
+    )
+
+    private data class DocxWrapRect(
+        val leftPt: Float,
+        val topPt: Float,
+        val rightPt: Float,
+        val bottomPt: Float
+    )
+
+    private data class PositionedDocxItem(
+        val behindDoc: Boolean,
+        val relativeHeight: Long,
+        val order: Int,
+        val element: SlideElement
+    )
+
+    private fun parseDocxPageGeometry(sectPr: Element?): DocxPageGeometry {
+        val pgSz = sectPr?.let { findFirstChildLocal(it, "pgSz") }
+        val wPt = pgSz?.attributeLocalOrNs("w")?.toFloatOrNull()?.div(20f)?.coerceIn(200f, 3000f) ?: 612f
+        val hPt = pgSz?.attributeLocalOrNs("h")?.toFloatOrNull()?.div(20f)?.coerceIn(200f, 4000f) ?: 792f
+        val pgMar = sectPr?.let { findFirstChildLocal(it, "pgMar") }
+        val marT = pgMar?.attributeLocalOrNs("top")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 300f) ?: 72f
+        val marB = pgMar?.attributeLocalOrNs("bottom")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 300f) ?: 72f
+        val marL = pgMar?.attributeLocalOrNs("left")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 300f) ?: 72f
+        val marR = pgMar?.attributeLocalOrNs("right")?.toFloatOrNull()?.div(20f)?.coerceIn(0f, 300f) ?: 72f
+        val linePitch = sectPr?.let { findFirstChildLocal(it, "docGrid") }
+            ?.attributeLocalOrNs("linePitch")?.toFloatOrNull()?.div(20f)?.coerceIn(8f, 60f) ?: 18f
+        return DocxPageGeometry(
+            widthPt = wPt,
+            heightPt = hPt,
+            marginTopPt = marT,
+            marginBottomPt = marB,
+            marginLeftPt = marL,
+            marginRightPt = marR,
+            linePitchPt = linePitch
+        )
+    }
+
+    private fun collectUnwrappedElements(root: Element, localName: String): List<Element> {
+        val result = mutableListOf<Element>()
+        fun walk(el: Element) {
+            for (child in directChildrenUnwrapped(el)) {
+                val n = child.localName ?: child.nodeName.substringAfter(':')
+                if (n == localName) result.add(child)
+                walk(child)
+            }
+        }
+        walk(root)
+        return result
+    }
+
+    private fun collectBodyParagraphElements(container: Element): List<Element> {
+        val out = mutableListOf<Element>()
+        for (node in directChildrenUnwrapped(container)) {
+            when (node.localName ?: node.nodeName.substringAfter(':')) {
+                "p" -> out.add(node)
+                "sdt" -> {
+                    findFirstChildLocal(node, "sdtContent")?.let {
+                        out.addAll(collectBodyParagraphElements(it))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun buildDocxPositionedPages(
+        body: Element,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
+        numberingFormats: Map<Pair<String, Int>, String>,
+        docRels: Map<String, String>,
+        hyperlinkIds: Set<String>,
+        entries: Map<String, ByteArray>,
+        pageBackgroundFill: FillStyle?
+    ): List<SlideData> {
+        val topChildren = directChildrenUnwrapped(body)
+        val hasBodyTables = topChildren.any { (it.localName ?: it.nodeName.substringAfter(':')) == "tbl" }
+        if (hasBodyTables) return emptyList()
+
+        val bodyParas = collectBodyParagraphElements(body)
+        if (bodyParas.isEmpty() || bodyParas.size > 60) return emptyList()
+
+        var totalAnchors = 0
+        var totalAnchoredShapes = 0
+        for (p in bodyParas) {
+            val anchors = collectUnwrappedElements(p, "anchor")
+            totalAnchors += anchors.size
+            for (a in anchors) {
+                val hasShapeOrPic = collectUnwrappedElements(a, "wsp").isNotEmpty() ||
+                    collectUnwrappedElements(a, "pic").isNotEmpty()
+                if (hasShapeOrPic) totalAnchoredShapes++
+            }
+        }
+        if (totalAnchors < 3 || totalAnchoredShapes < 2) return emptyList()
+
+        val geom = parseDocxPageGeometry(findFirstChildLocal(body, "sectPr"))
+        val contentW = (geom.widthPt - geom.marginLeftPt - geom.marginRightPt).coerceAtLeast(100f)
+        val contentH = (geom.heightPt - geom.marginTopPt - geom.marginBottomPt).coerceAtLeast(100f)
+        val hasWatermarkBg = pageBackgroundFill?.imageBytes != null
+
+        val pages = mutableListOf<SlideData>()
+        var pageItems = mutableListOf<PositionedDocxItem>()
+        var wrapExclusions = mutableListOf<DocxWrapRect>()
+        var cursorYPt = geom.marginTopPt
+        var isFirstParaOnPage = true
+        var orderCounter = 0
+        val listCounters = mutableMapOf<Pair<String, Int>, Int>()
+
+        fun flushPage() {
+            if (pageItems.isEmpty()) return
+            val sortedElements = pageItems
+                .sortedWith(
+                    compareBy<PositionedDocxItem>(
+                        { !it.behindDoc },
+                        { it.relativeHeight },
+                        { it.order }
+                    )
+                )
+                .map { it.element }
+            pages.add(
+                SlideData(
+                    slideNumber = pages.size + 1,
+                    widthPt = geom.widthPt,
+                    heightPt = geom.heightPt,
+                    backgroundColorArgb = pageBackgroundFill?.solidColorArgb,
+                    elements = sortedElements
+                )
+            )
+            pageItems = mutableListOf()
+            wrapExclusions = mutableListOf()
+            cursorYPt = geom.marginTopPt
+            isFirstParaOnPage = true
+        }
+
+        for (pEl in bodyParas) {
+            val pPr = findFirstChildLocal(pEl, "pPr")
+            val hasPageBreakBefore = pPr?.let { findFirstChildLocal(it, "pageBreakBefore") } != null
+            val hasExplicitPageBreak = collectUnwrappedElements(pEl, "br")
+                .any { it.attributeLocalOrNs("type").equals("page", ignoreCase = true) }
+            if ((hasPageBreakBefore || hasExplicitPageBreak) && pageItems.isNotEmpty()) {
+                flushPage()
+            }
+
+            val pStyleId = pPr?.let { findFirstChildLocal(it, "pStyle") }?.attributeLocalOrNs("val")
+                ?: styles.defaultParaStyleId
+            val baseParaStyle = pStyleId?.let { styles.paraStyles[it] } ?: styles.defaultParaStyle
+            val inlineParaStyle = pPr?.let { parseDocxPPr(it, themeColorMap) } ?: DocxParaStyle()
+            val mergedPara = baseParaStyle.merge(inlineParaStyle)
+            val inlineRunDefaults = pPr?.let { findFirstChildLocal(it, "rPr") }
+                ?.let { parseDocxRPr(it, themeColorMap) }
+            val paragraphRunBase = if (inlineRunDefaults != null) {
+                mergedPara.runStyle.merge(inlineRunDefaults)
+            } else {
+                mergedPara.runStyle
+            }
+
+            // 1. Place all floating wp:anchor elements anchored to this paragraph
+            val anchors = collectUnwrappedElements(pEl, "anchor")
+            for (anchor in anchors) {
+                val extent = findFirstChildLocal(anchor, "extent")
+                val rawWPt = extent?.attributeLocalOrNs("cx")?.toFloatOrNull()?.div(12_700f) ?: 0f
+                val rawHPt = extent?.attributeLocalOrNs("cy")?.toFloatOrNull()?.div(12_700f) ?: 0f
+                val behindDoc = anchor.attributeLocalOrNs("behindDoc").let {
+                    it == "1" || it.equals("true", ignoreCase = true)
+                }
+                val relHeight = anchor.attributeLocalOrNs("relativeHeight")?.toLongOrNull() ?: 0L
+
+                val posH = findFirstChildLocal(anchor, "positionH")
+                val relFromH = posH?.attributeLocalOrNs("relativeFrom")?.lowercase().orEmpty()
+                val (refLeft, refW) = when (relFromH) {
+                    "page" -> 0f to geom.widthPt
+                    "rightmargin" -> (geom.widthPt - geom.marginRightPt) to geom.marginRightPt
+                    else -> geom.marginLeftPt to contentW
+                }
+                val posHOffsetPt = posH?.let { findFirstChildLocal(it, "posOffset") }
+                    ?.textContent?.trim()?.toFloatOrNull()?.div(12_700f)
+                val posHAlign = posH?.let { findFirstChildLocal(it, "align") }
+                    ?.textContent?.trim()?.lowercase()
+                val xPt = when {
+                    posHOffsetPt != null -> refLeft + posHOffsetPt
+                    posHAlign == "center" -> refLeft + (refW - rawWPt) / 2f
+                    posHAlign == "right" -> refLeft + refW - rawWPt
+                    else -> refLeft
+                }
+
+                val posV = findFirstChildLocal(anchor, "positionV")
+                val relFromV = posV?.attributeLocalOrNs("relativeFrom")?.lowercase().orEmpty()
+                val (refTop, refH) = when (relFromV) {
+                    "page" -> 0f to geom.heightPt
+                    "margin", "topmargin" -> geom.marginTopPt to contentH
+                    else -> cursorYPt to contentH
+                }
+                val posVOffsetPt = posV?.let { findFirstChildLocal(it, "posOffset") }
+                    ?.textContent?.trim()?.toFloatOrNull()?.div(12_700f)
+                val posVAlign = posV?.let { findFirstChildLocal(it, "align") }
+                    ?.textContent?.trim()?.lowercase()
+                val yPt = when {
+                    posVOffsetPt != null -> refTop + posVOffsetPt
+                    posVAlign == "center" -> refTop + (refH - rawHPt) / 2f
+                    posVAlign == "bottom" -> refTop + refH - rawHPt
+                    else -> refTop
+                }
+
+                val hasSquareWrap = findFirstChildLocal(anchor, "wrapSquare") != null ||
+                    findFirstChildLocal(anchor, "wrapTight") != null ||
+                    findFirstChildLocal(anchor, "wrapThrough") != null
+                if (hasSquareWrap && rawWPt > 1f && rawHPt > 1f) {
+                    val distL = anchor.attributeLocalOrNs("distL")?.toFloatOrNull()?.div(12_700f) ?: 9f
+                    val distR = anchor.attributeLocalOrNs("distR")?.toFloatOrNull()?.div(12_700f) ?: 9f
+                    val distT = anchor.attributeLocalOrNs("distT")?.toFloatOrNull()?.div(12_700f) ?: 0f
+                    val distB = anchor.attributeLocalOrNs("distB")?.toFloatOrNull()?.div(12_700f) ?: 0f
+                    wrapExclusions.add(
+                        DocxWrapRect(
+                            leftPt = xPt - distL,
+                            topPt = yPt - distT,
+                            rightPt = xPt + rawWPt + distR,
+                            bottomPt = yPt + rawHPt + distB
+                        )
+                    )
+                }
+
+                val picEl = collectUnwrappedElements(anchor, "pic").firstOrNull()
+                if (picEl != null && rawWPt > 1f && rawHPt > 1f) {
+                    val blip = findElementsByLocalName(picEl, "blip").firstOrNull()
+                    val rId = blip?.attributeLocalOrNs("embed") ?: blip?.attributeLocalOrNs("link")
+                    val imgBytes = rId?.let { docRels[it] }?.let { entries[it] }
+                    if (imgBytes != null) {
+                        pageItems.add(
+                            PositionedDocxItem(
+                                behindDoc = behindDoc,
+                                relativeHeight = relHeight,
+                                order = orderCounter++,
+                                element = SlideElement.ImageElement(
+                                    xRatio = xPt / geom.widthPt,
+                                    yRatio = yPt / geom.heightPt,
+                                    wRatio = rawWPt / geom.widthPt,
+                                    hRatio = rawHPt / geom.heightPt,
+                                    bytes = imgBytes
+                                )
+                            )
+                        )
+                        continue
+                    }
+                }
+
+                val wspEl = collectUnwrappedElements(anchor, "wsp").firstOrNull()
+                if (wspEl != null) {
+                    val el = parseAnchoredWspShape(
+                        wspEl = wspEl,
+                        xPt = xPt,
+                        yPt = yPt,
+                        wPt = rawWPt,
+                        hPt = rawHPt,
+                        pageW = geom.widthPt,
+                        pageH = geom.heightPt,
+                        styles = styles,
+                        themeColorMap = themeColorMap,
+                        numberingFormats = numberingFormats,
+                        hyperlinkIds = hyperlinkIds,
+                        listCounters = listCounters,
+                        hasWatermarkBg = hasWatermarkBg
+                    )
+                    if (el != null) {
+                        pageItems.add(
+                            PositionedDocxItem(
+                                behindDoc = behindDoc,
+                                relativeHeight = relHeight,
+                                order = orderCounter++,
+                                element = el
+                            )
+                        )
+                    }
+                }
+            }
+
+            // 2. Place any inline paragraph text (wrapped around active wrapSquare exclusions)
+            val spans = extractDocxRuns(
+                container = pEl,
+                baseRunStyle = paragraphRunBase,
+                styles = styles,
+                themeColorMap = themeColorMap,
+                hyperlinkIds = hyperlinkIds
+            )
+            val combinedText = spans.joinToString("") { it.text }
+            val lineMult = (mergedPara.lineSpacingMultiplier ?: 1.15f).coerceIn(0.85f, 3.0f)
+            val spcBeforePt = if (isFirstParaOnPage) 0f else (mergedPara.spacingBeforeDp ?: 0f)
+            val spcAfterPt = mergedPara.spacingAfterDp ?: 6f
+
+            if (combinedText.isNotBlank()) {
+                val maxSz = spans.mapNotNull { it.fontSizeSp }.maxOrNull()
+                    ?: paragraphRunBase.fontSizeSp
+                    ?: 14f
+                val paraStartY = cursorYPt + spcBeforePt
+                var boxLeftPt = geom.marginLeftPt
+                var boxRightPt = geom.widthPt - geom.marginRightPt
+
+                for (ex in wrapExclusions) {
+                    if (paraStartY < ex.bottomPt && paraStartY + maxSz > ex.topPt) {
+                        val leftGap = ex.leftPt - boxLeftPt
+                        val rightGap = boxRightPt - ex.rightPt
+                        if (rightGap >= leftGap && ex.rightPt > boxLeftPt) {
+                            boxLeftPt = ex.rightPt
+                        } else if (ex.leftPt < boxRightPt) {
+                            boxRightPt = ex.leftPt
+                        }
+                    }
+                }
+
+                val boxWPt = (boxRightPt - boxLeftPt).coerceAtLeast(48f)
+                val upperCount = combinedText.count { it.isUpperCase() }
+                val letterCount = combinedText.count { it.isLetter() }.coerceAtLeast(1)
+                val isMostlyUpper = upperCount.toFloat() / letterCount > 0.6f
+                val avgCharWPt = maxSz * (if (isMostlyUpper) 0.66f else 0.50f)
+                val estLines = maxOf(
+                    1,
+                    combinedText.split('\n').sumOf { line ->
+                        ceil((line.length * avgCharWPt) / (boxWPt - 4f).coerceAtLeast(24f)).toInt().coerceAtLeast(1)
+                    }
+                )
+                val textHeightPt = estLines * maxSz * lineMult
+                val boxHPt = (textHeightPt + 8f).coerceAtLeast(maxSz * 1.4f)
+
+                pageItems.add(
+                    PositionedDocxItem(
+                        behindDoc = false,
+                        relativeHeight = 1_000_000L + orderCounter,
+                        order = orderCounter++,
+                        element = SlideElement.TextShape(
+                            xRatio = boxLeftPt / geom.widthPt,
+                            yRatio = paraStartY / geom.heightPt,
+                            wRatio = boxWPt / geom.widthPt,
+                            hRatio = boxHPt / geom.heightPt,
+                            backgroundColorArgb = mergedPara.bgColorArgb,
+                            paddingLeftPt = 0f,
+                            paddingRightPt = 0f,
+                            paddingTopPt = 0f,
+                            paddingBottomPt = 0f,
+                            paragraphs = listOf(
+                                SlideParagraph(
+                                    spans = spans,
+                                    align = mergedPara.align ?: DocTextAlign.START,
+                                    lineSpacingMultiplier = lineMult,
+                                    spacingBeforePt = 0f,
+                                    spacingAfterPt = 0f
+                                )
+                            )
+                        )
+                    )
+                )
+
+                cursorYPt = paraStartY + textHeightPt + spcAfterPt
+                isFirstParaOnPage = false
+            } else {
+                val emptyFontSz = paragraphRunBase.fontSizeSp ?: 12f
+                val emptyStep = maxOf(geom.linePitchPt, emptyFontSz * lineMult) + spcAfterPt
+                cursorYPt += emptyStep
+                isFirstParaOnPage = false
+            }
+        }
+
+        flushPage()
+        return pages
+    }
+
+    private fun parseAnchoredWspShape(
+        wspEl: Element,
+        xPt: Float,
+        yPt: Float,
+        wPt: Float,
+        hPt: Float,
+        pageW: Float,
+        pageH: Float,
+        styles: DocxStylesContext,
+        themeColorMap: Map<String, Int>,
+        numberingFormats: Map<Pair<String, Int>, String>,
+        hyperlinkIds: Set<String>,
+        listCounters: MutableMap<Pair<String, Int>, Int>,
+        hasWatermarkBg: Boolean
+    ): SlideElement.TextShape? {
+        val spPr = findFirstChildLocal(wspEl, "spPr")
+        val styleEl = findFirstChildLocal(wspEl, "style")
+        val prstGeom = spPr?.let { findFirstChildLocal(it, "prstGeom") }?.attributeLocalOrNs("prst").orEmpty()
+        val isConnector = findFirstChildLocal(wspEl, "cNvCnPr") != null || prstGeom.equals("line", ignoreCase = true)
+
+        val lnEl = spPr?.let { findFirstChildLocal(it, "ln") }
+        val lnNoFill = lnEl != null && findFirstChildLocal(lnEl, "noFill") != null
+        val lnWidthPt = lnEl?.attributeLocalOrNs("w")?.toFloatOrNull()?.div(12_700f)?.coerceIn(0.5f, 6f) ?: 1.25f
+        val lnColor = if (lnNoFill) {
+            null
+        } else {
+            lnEl?.let { findFirstChildLocal(it, "solidFill") }
+                ?.let { extractDrawingSolidColor(it, themeColorMap, DEFAULT_CLR_MAP) }
+                ?: styleEl?.let { findFirstChildLocal(it, "lnRef") }
+                    ?.takeIf { it.attributeLocalOrNs("idx") != "0" }
+                    ?.let { extractColorContainer(it, themeColorMap, DEFAULT_CLR_MAP) }
+        }
+
+        if (isConnector) {
+            val lineColor = lnColor ?: return null
+            val effWPt = maxOf(wPt, lnWidthPt, 1.5f)
+            val effHPt = maxOf(hPt, lnWidthPt, 1.5f)
+            return SlideElement.TextShape(
+                xRatio = xPt / pageW,
+                yRatio = yPt / pageH,
+                wRatio = effWPt / pageW,
+                hRatio = effHPt / pageH,
+                backgroundColorArgb = lineColor,
+                cornerRadiusDp = 0f,
+                paddingLeftPt = 0f,
+                paddingRightPt = 0f,
+                paddingTopPt = 0f,
+                paddingBottomPt = 0f,
+                paragraphs = emptyList()
+            )
+        }
+
+        if (wPt <= 0.5f || hPt <= 0.5f) return null
+
+        val rawFillArgb = extractDrawingShapeFillColor(wspEl, themeColorMap)
+        val effectiveFillArgb = if (hasWatermarkBg && lnColor == null && rawFillArgb == 0xFFFFFFFF.toInt()) {
+            null
+        } else {
+            rawFillArgb
+        }
+
+        val bodyPr = findFirstChildLocal(wspEl, "bodyPr")
+        val vAlign = when (bodyPr?.attributeLocalOrNs("anchor")?.lowercase()) {
+            "ctr" -> SlideVerticalAlign.CENTER
+            "b" -> SlideVerticalAlign.BOTTOM
+            else -> SlideVerticalAlign.TOP
+        }
+        val padL = bodyPr?.attributeLocalOrNs("lIns")?.toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 7.2f
+        val padR = bodyPr?.attributeLocalOrNs("rIns")?.toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 7.2f
+        val padT = bodyPr?.attributeLocalOrNs("tIns")?.toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 3.6f
+        val padB = bodyPr?.attributeLocalOrNs("bIns")?.toFloatOrNull()?.div(12_700f)?.coerceIn(0f, 36f) ?: 3.6f
+
+        val txbxContent = findFirstChildLocal(wspEl, "txbx")?.let { findFirstChildLocal(it, "txbxContent") }
+        val slideParagraphs = mutableListOf<SlideParagraph>()
+
+        if (txbxContent != null) {
+            var pendingBlankPt = 0f
+            for (pEl in collectBodyParagraphElements(txbxContent)) {
+                val pPr = findFirstChildLocal(pEl, "pPr")
+                val pStyleId = pPr?.let { findFirstChildLocal(it, "pStyle") }?.attributeLocalOrNs("val")
+                    ?: styles.defaultParaStyleId
+                val baseParaStyle = pStyleId?.let { styles.paraStyles[it] } ?: styles.defaultParaStyle
+                val inlineParaStyle = pPr?.let { parseDocxPPr(it, themeColorMap) } ?: DocxParaStyle()
+                val mergedPara = baseParaStyle.merge(inlineParaStyle)
+                val inlineRunDefaults = pPr?.let { findFirstChildLocal(it, "rPr") }
+                    ?.let { parseDocxRPr(it, themeColorMap) }
+                val paragraphRunBase = if (inlineRunDefaults != null) {
+                    mergedPara.runStyle.merge(inlineRunDefaults)
+                } else {
+                    mergedPara.runStyle
+                }
+
+                val spans = extractDocxRuns(
+                    container = pEl,
+                    baseRunStyle = paragraphRunBase,
+                    styles = styles,
+                    themeColorMap = themeColorMap,
+                    hyperlinkIds = hyperlinkIds
+                )
+                val combined = spans.joinToString("") { it.text }
+                val lineMult = (mergedPara.lineSpacingMultiplier ?: 1.15f).coerceIn(0.85f, 3.0f)
+                val spcBef = if (slideParagraphs.isNotEmpty() || pendingBlankPt > 0f) {
+                    mergedPara.spacingBeforeDp ?: 0f
+                } else {
+                    0f
+                }
+                val spcAft = mergedPara.spacingAfterDp ?: 4f
+
+                if (combined.isBlank()) {
+                    if (slideParagraphs.isNotEmpty()) {
+                        val sz = paragraphRunBase.fontSizeSp ?: 10f
+                        pendingBlankPt += (sz * lineMult + spcBef + spcAft).coerceIn(2f, 48f)
+                    }
+                    continue
+                }
+
+                if (pendingBlankPt > 0f && slideParagraphs.isNotEmpty()) {
+                    val prev = slideParagraphs.last()
+                    slideParagraphs[slideParagraphs.lastIndex] = prev.copy(
+                        spacingAfterPt = (prev.spacingAfterPt + pendingBlankPt).coerceIn(0f, 96f)
+                    )
+                    pendingBlankPt = 0f
+                }
+
+                var listMarker: String? = null
+                val numId = mergedPara.numId
+                val ilvl = (mergedPara.ilvl ?: 0).coerceIn(0, 5)
+                if (numId != null && numId != "0") {
+                    val fmt = numberingFormats[numId to ilvl] ?: "bullet"
+                    listMarker = if (fmt == "bullet" || fmt == "none") {
+                        "•"
+                    } else {
+                        val nextNum = (listCounters[numId to ilvl] ?: 0) + 1
+                        listCounters[numId to ilvl] = nextNum
+                        formatListCounter(nextNum, fmt)
+                    }
+                }
+
+                slideParagraphs.add(
+                    SlideParagraph(
+                        spans = spans,
+                        align = mergedPara.align ?: DocTextAlign.START,
+                        indentLevel = (mergedPara.indentLevel ?: 0).coerceIn(0, 5),
+                        isBullet = listMarker != null,
+                        bulletChar = listMarker ?: "•",
+                        lineSpacingMultiplier = lineMult,
+                        spacingBeforePt = spcBef,
+                        spacingAfterPt = spcAft
+                    )
+                )
+            }
+            if (slideParagraphs.isNotEmpty()) {
+                val lastIdx = slideParagraphs.lastIndex
+                slideParagraphs[lastIdx] = slideParagraphs[lastIdx].copy(spacingAfterPt = 0f)
+            }
+        }
+
+        if (slideParagraphs.isEmpty() && effectiveFillArgb == null && lnColor == null) return null
+
+        val cornerDp = when {
+            prstGeom.equals("roundRect", ignoreCase = true) -> 8f
+            else -> 0f
+        }
+        return SlideElement.TextShape(
+            xRatio = xPt / pageW,
+            yRatio = yPt / pageH,
+            wRatio = wPt / pageW,
+            hRatio = hPt / pageH,
+            backgroundColorArgb = effectiveFillArgb,
+            borderColorArgb = lnColor,
+            borderWidthDp = lnWidthPt,
+            cornerRadiusDp = cornerDp,
+            isOval = prstGeom.equals("ellipse", ignoreCase = true),
+            verticalAlign = vAlign,
+            paddingLeftPt = padL,
+            paddingRightPt = padR,
+            paddingTopPt = padT,
+            paddingBottomPt = padB,
+            paragraphs = slideParagraphs
+        )
     }
 }
